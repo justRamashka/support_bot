@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import logging
 import socket
+from utils import AlbumMiddleware
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -93,6 +94,7 @@ async def main() -> None:
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     dp = Dispatcher()
+    dp.message.middleware(AlbumMiddleware(latency=0.5))
     dp.include_router(setup_routers())
 
     worker_task = asyncio.create_task(ticket_lifecycle_worker(bot, db))

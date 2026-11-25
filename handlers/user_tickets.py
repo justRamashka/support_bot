@@ -23,6 +23,7 @@ from keyboards import (
 from states import TicketStates
 from texts import TEXTS
 from utils import (
+    build_input_media,
     extract_message_payload,
     format_ban_until,
     send_unregistered_warning,
@@ -348,13 +349,13 @@ async def on_user_reopen_ticket(
     )
     await callback.answer()
 
-
 @router.message(TicketStates.composing_ticket, ~F.text.startswith("/"))
 async def create_ticket_and_send_first_message(
     message: Message,
     state: FSMContext,
     bot: Bot,
     db: Database,
+    album: list[Message] | None = None,
 ) -> None:
     user_id = message.from_user.id
     user = await db.get_user(user_id)
@@ -417,7 +418,10 @@ async def create_ticket_and_send_first_message(
 
     await state.clear()
 
-    content_type, text, attachment = extract_message_payload(message)
+    items = album or [message]
+    caption_msg = next((m for m in items if m.caption or m.text), items[0])
+    content_type, text, _ = extract_message_payload(caption_msg)
+
     db_msg_id = await db.register_message(
         ticket_id=ticket_id,
         user_id=user_id,
@@ -425,25 +429,37 @@ async def create_ticket_and_send_first_message(
         content_type=content_type,
         text=text,
         status="pending",
-        user_chat_msg_id=message.message_id,
+        user_chat_msg_id=items[0].message_id,
         actor_tg_id=user_id,
     )
-    if attachment:
-        await db.add_attachment(message_id=db_msg_id, **attachment)
+    for item in items:
+        _, _, attachment = extract_message_payload(item)
+        if attachment:
+            await db.add_attachment(message_id=db_msg_id, **attachment)
 
     try:
-        copied = await bot.copy_message(
-            chat_id=SUPPORT_GROUP_ID,
-            from_chat_id=user_id,
-            message_id=message.message_id,
-            message_thread_id=topic_id,
-        )
+        if album:
+            sent_msgs = await bot.send_media_group(
+                chat_id=SUPPORT_GROUP_ID,
+                message_thread_id=topic_id,
+                media=build_input_media(album),
+            )
+            sent_topic_msg_id = sent_msgs[0].message_id
+        else:
+            copied = await bot.copy_message(
+                chat_id=SUPPORT_GROUP_ID,
+                from_chat_id=user_id,
+                message_id=message.message_id,
+                message_thread_id=topic_id,
+            )
+            sent_topic_msg_id = copied.message_id
+
         await db.update_message(
             db_msg_id,
             status="delivered",
-            topic_msg_id=copied.message_id,
+            topic_msg_id=sent_topic_msg_id,
         )
-        await set_safe_reaction(bot, user_id, message.message_id, "👍")
+        await set_safe_reaction(bot, user_id, items[0].message_id, "👍")
     except TelegramBadRequest as exc:
         await db.add_log(
             actor_type="system",
@@ -465,6 +481,7 @@ async def handle_user_messages(
     state: FSMContext,
     bot: Bot,
     db: Database,
+    album: list[Message] | None = None,
 ) -> None:
     user_id = message.from_user.id
 
@@ -507,7 +524,10 @@ async def handle_user_messages(
             await update_ticket_card(bot, db, ticket_id)
             await sync_ticket_alert(bot, db, ticket_id)
 
-        content_type, text, attachment = extract_message_payload(message)
+        items = album or [message]
+        caption_msg = next((m for m in items if m.caption or m.text), items[0])
+        content_type, text, _ = extract_message_payload(caption_msg)
+
         db_msg_id = await db.register_message(
             ticket_id=ticket_id,
             user_id=user_id,
@@ -515,25 +535,37 @@ async def handle_user_messages(
             content_type=content_type,
             text=text,
             status="pending",
-            user_chat_msg_id=message.message_id,
+            user_chat_msg_id=items[0].message_id,
             actor_tg_id=user_id,
         )
-        if attachment:
-            await db.add_attachment(message_id=db_msg_id, **attachment)
+        for item in items:
+            _, _, attachment = extract_message_payload(item)
+            if attachment:
+                await db.add_attachment(message_id=db_msg_id, **attachment)
 
         try:
-            copied = await bot.copy_message(
-                chat_id=SUPPORT_GROUP_ID,
-                from_chat_id=user_id,
-                message_id=message.message_id,
-                message_thread_id=topic_id,
-            )
+            if album:
+                sent_msgs = await bot.send_media_group(
+                    chat_id=SUPPORT_GROUP_ID,
+                    message_thread_id=topic_id,
+                    media=build_input_media(album),
+                )
+                sent_topic_msg_id = sent_msgs[0].message_id
+            else:
+                copied = await bot.copy_message(
+                    chat_id=SUPPORT_GROUP_ID,
+                    from_chat_id=user_id,
+                    message_id=message.message_id,
+                    message_thread_id=topic_id,
+                )
+                sent_topic_msg_id = copied.message_id
+
             await db.update_message(
                 db_msg_id,
                 status="delivered",
-                topic_msg_id=copied.message_id,
+                topic_msg_id=sent_topic_msg_id,
             )
-            await set_safe_reaction(bot, user_id, message.message_id, "👍")
+            await set_safe_reaction(bot, user_id, items[0].message_id, "👍")
         except TelegramBadRequest as exc:
             if is_topic_missing_error(exc):
                 username = f"@{message.from_user.username}" if message.from_user.username else "—"
@@ -547,18 +579,28 @@ async def handle_user_messages(
                     error_text=str(exc),
                 )
                 if new_topic_id:
-                    copied = await bot.copy_message(
-                        chat_id=SUPPORT_GROUP_ID,
-                        from_chat_id=user_id,
-                        message_id=message.message_id,
-                        message_thread_id=new_topic_id,
-                    )
+                    if album:
+                        sent_msgs = await bot.send_media_group(
+                            chat_id=SUPPORT_GROUP_ID,
+                            message_thread_id=new_topic_id,
+                            media=build_input_media(album),
+                        )
+                        sent_topic_msg_id = sent_msgs[0].message_id
+                    else:
+                        copied = await bot.copy_message(
+                            chat_id=SUPPORT_GROUP_ID,
+                            from_chat_id=user_id,
+                            message_id=message.message_id,
+                            message_thread_id=new_topic_id,
+                        )
+                        sent_topic_msg_id = copied.message_id
+
                     await db.update_message(
                         db_msg_id,
                         status="delivered",
-                        topic_msg_id=copied.message_id,
+                        topic_msg_id=sent_topic_msg_id,
                     )
-                    await set_safe_reaction(bot, user_id, message.message_id, "👍")
+                    await set_safe_reaction(bot, user_id, items[0].message_id, "👍")
                 else:
                     await message.answer(
                         text=TEXTS[lang]["ticket_resolved_notify"].format(ticket_id=ticket_id)

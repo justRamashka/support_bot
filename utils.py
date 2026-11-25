@@ -9,6 +9,21 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import Message, ReactionTypeEmoji
 
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from aiogram import BaseMiddleware
+from aiogram.types import (
+    InputMediaAudio,
+    InputMediaDocument,
+    InputMediaPhoto,
+    InputMediaVideo,
+    Message,
+    TelegramObject,
+)
+
 def is_valid_name(raw_text: str) -> bool:
     cleaned = raw_text.strip()
     if not (2 <= len(cleaned) <= 50):
@@ -206,3 +221,70 @@ async def set_safe_reaction(
         )
     except TelegramBadRequest:
         pass
+
+
+
+
+
+
+class AlbumMiddleware(BaseMiddleware):
+    def __init__(self, latency: float = 0.5) -> None:
+        self.latency = latency
+        self.album_data: dict[str, list[Message]] = {}
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: dict[str, Any],
+    ) -> Any:
+        if not isinstance(event, Message) or not event.media_group_id:
+            return await handler(event, data)
+
+        group_id = event.media_group_id
+        if group_id in self.album_data:
+            self.album_data[group_id].append(event)
+            return None
+
+        self.album_data[group_id] = [event]
+        await asyncio.sleep(self.latency)
+
+        album = sorted(self.album_data.pop(group_id, []), key=lambda m: m.message_id)
+        data["album"] = album
+        return await handler(event, data)
+
+InputMediaItem = InputMediaPhoto | InputMediaVideo | InputMediaDocument | InputMediaAudio 
+
+def build_input_media(album: list[Message]) -> list[InputMediaItem]:
+    media_group: list[InputMediaItem] = []
+    captioned_msgs = [m for m in album if m.caption]
+    single_caption_msg = captioned_msgs[0] if len(captioned_msgs) == 1 else None
+    is_document_album = bool(album and album[0].document)
+
+    for idx, msg in enumerate(album):
+        if single_caption_msg is not None:
+            target_idx = (len(album) - 1) if is_document_album else 0
+            if idx == target_idx:
+                caption = single_caption_msg.caption
+                caption_entities = single_caption_msg.caption_entities
+            else:
+                caption = None
+                caption_entities = None
+        else:
+            caption = msg.caption
+            caption_entities = msg.caption_entities
+
+        kwargs = {
+            "caption": caption,
+            "caption_entities": caption_entities,
+            "parse_mode": None,
+        }
+        if msg.photo:
+            media_group.append(InputMediaPhoto(media=msg.photo[-1].file_id, **kwargs))
+        elif msg.video:
+            media_group.append(InputMediaVideo(media=msg.video.file_id, **kwargs))
+        elif msg.document:
+            media_group.append(InputMediaDocument(media=msg.document.file_id, **kwargs))
+        elif msg.audio:
+            media_group.append(InputMediaAudio(media=msg.audio.file_id, **kwargs))
+    return media_group

@@ -18,6 +18,7 @@ from keyboards import (
 )
 from texts import TEXTS
 from utils import (
+    build_input_media,
     extract_message_payload,
     format_agent_name,
     format_ban_until,
@@ -402,9 +403,13 @@ async def cmd_support_note(message: Message, command: CommandObject) -> None:
         return
     await message.reply("📝 <i>Internal note saved (not sent to user).</i>")
 
-# 4. ПЕРЕСИЛАННЯ ВІДПОВІДІ САПОРТУ ЮЗЕРУ
 @router.message(F.content_type.in_(COPYABLE_CONTENT_TYPES))
-async def relay_support_to_user(message: Message, bot: Bot, db: Database) -> None:
+async def relay_support_to_user(
+    message: Message,
+    bot: Bot,
+    db: Database,
+    album: list[Message] | None = None,
+) -> None:
     if message.from_user and message.from_user.is_bot:
         return
     if message.text and message.text.startswith("/"):
@@ -427,7 +432,10 @@ async def relay_support_to_user(message: Message, bot: Bot, db: Database) -> Non
     user_record = await db.get_user(target_user_id)
     user_lang = user_record["lang"] if user_record else "en"
 
-    content_type, text, attachment = extract_message_payload(message)
+    items = album or [message]
+    caption_msg = next((m for m in items if m.caption or m.text), items[0])
+    content_type, text, _ = extract_message_payload(caption_msg)
+
     db_msg_id = await db.register_message(
         ticket_id=ticket_id,
         user_id=target_user_id,
@@ -435,11 +443,13 @@ async def relay_support_to_user(message: Message, bot: Bot, db: Database) -> Non
         content_type=content_type,
         text=text,
         status="pending",
-        topic_msg_id=message.message_id,
+        topic_msg_id=items[0].message_id,
         actor_tg_id=agent_id,
     )
-    if attachment:
-        await db.add_attachment(message_id=db_msg_id, **attachment)
+    for item in items:
+        _, _, attachment = extract_message_payload(item)
+        if attachment:
+            await db.add_attachment(message_id=db_msg_id, **attachment)
 
     try:
         # 1. Якщо тікет ще новий або без призначеного агента — спочатку беремо в роботу (new -> open)
@@ -461,21 +471,34 @@ async def relay_support_to_user(message: Message, bot: Bot, db: Database) -> Non
 
             ticket["state"] = "open"
 
-        # 2. Тепер пересилаємо саму відповідь сапорту з кнопкою
-        copied = await bot.copy_message(
-            chat_id=target_user_id,
-            from_chat_id=SUPPORT_GROUP_ID,
-            message_id=message.message_id,
-            reply_markup=get_user_resolve_keyboard(user_lang, ticket_id),
-        )
-        await db.update_message(
-            db_msg_id,
-            status="delivered",
-            user_chat_msg_id=copied.message_id,
-        )
-
-        # Переводимо повідомлення у статус 'answered' після відповіді сапорту
-        await db.mark_ticket_messages_answered(ticket_id)
+        # 2. Пересилаємо альбом або одиночне повідомлення юзеру
+        if album:
+            sent_msgs = await bot.send_media_group(
+                chat_id=target_user_id,
+                media=build_input_media(album),
+            )
+            await bot.send_message(
+                chat_id=target_user_id,
+                text="📎 <i>Attachments sent.</i>",
+                reply_markup=get_user_resolve_keyboard(user_lang, ticket_id),
+            )
+            await db.update_message(
+                db_msg_id,
+                status="delivered",
+                user_chat_msg_id=sent_msgs[0].message_id,
+            )
+        else:
+            copied = await bot.copy_message(
+                chat_id=target_user_id,
+                from_chat_id=SUPPORT_GROUP_ID,
+                message_id=message.message_id,
+                reply_markup=get_user_resolve_keyboard(user_lang, ticket_id),
+            )
+            await db.update_message(
+                db_msg_id,
+                status="delivered",
+                user_chat_msg_id=copied.message_id,
+            )
 
         # Переводимо повідомлення у статус 'answered' після відповіді сапорту
         await db.mark_ticket_messages_answered(ticket_id)
@@ -507,6 +530,9 @@ async def relay_support_to_user(message: Message, bot: Bot, db: Database) -> Non
             level="error",
         )
         await message.reply(f"⚠️ Failed to deliver message to user: {html.escape(str(exc))}")
+
+
+
 # 5. СИНХРОНІЗАЦІЯ РЕДАГУВАННЯ ПОВІДОМЛЕННЯ САПОРТУ
 @router.edited_message()
 async def sync_support_edit_to_user(
