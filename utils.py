@@ -1,0 +1,208 @@
+from datetime import datetime, time, timedelta, timezone
+from typing import Any
+
+from aiogram.fsm.context import FSMContext
+from aiogram.types import Message
+
+from texts import TEXTS
+from aiogram import Bot
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import Message, ReactionTypeEmoji
+
+def is_valid_name(raw_text: str) -> bool:
+    cleaned = raw_text.strip()
+    if not (2 <= len(cleaned) <= 50):
+        return False
+    if cleaned.startswith("-") or cleaned.endswith("-"):
+        return False
+    if not any(ch.isalpha() for ch in cleaned):
+        return False
+    return all(ch.isalpha() or ch in (" ", "-") for ch in cleaned)
+
+
+def normalize_name(raw_text: str) -> str:
+    return " ".join(raw_text.strip().split())
+
+
+def parse_ban_duration(raw_duration: str) -> tuple[bool, datetime | None, str]:
+    val = raw_duration.strip().lower()
+    now = datetime.now(timezone.utc)
+    if val == "1h":
+        return True, now + timedelta(hours=1), "1h"
+    if val == "7d":
+        return True, now + timedelta(days=7), "7d"
+    if val == "perm":
+        return True, None, "permanent"
+    return False, None, ""
+
+
+def format_ban_until(ban_until: datetime | None) -> str:
+    if ban_until is None or ban_until.year >= 9999:
+        return "permanent"
+    return ban_until.strftime("%Y-%m-%d %H:%M UTC")
+
+
+async def send_unregistered_warning(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    lang = data.get("lang")
+    if lang in ("en", "sk"):
+        await message.answer(TEXTS[lang]["invalid_name"])
+    else:
+        await message.answer(
+            f"{TEXTS['en']['invalid_name']}\n{TEXTS['sk']['invalid_name']}"
+        )
+
+
+def format_agent_name(user) -> str:
+    if user.username:
+        return f"@{user.username}"
+    full = f"{user.first_name or ''} {user.last_name or ''}".strip()
+    return full or str(user.id)
+
+
+def is_non_working_hours(now: datetime) -> bool:
+    t = now.time()
+    return t >= time(22, 0) or t < time(10, 0)  # midnight wrap
+
+
+def should_send_autoreply(ticket: dict[str, Any], now: datetime) -> bool:
+    """
+    Повертає True не частіше одного разу за поточний неробочий період (22:00 -> 10:00).
+    last_autoreply_at у MariaDB зберігається в naive UTC.
+    """
+    if not is_non_working_hours(now):
+        return False
+
+    period_date = now.date() if now.time() >= time(22, 0) else (now - timedelta(days=1)).date()
+    period_start = datetime.combine(period_date, time(22, 0), tzinfo=now.tzinfo)
+
+    last_autoreply: datetime | None = ticket.get("last_autoreply_at")
+    if last_autoreply is None:
+        return True
+
+    if last_autoreply.tzinfo is None:
+        last_autoreply = last_autoreply.replace(tzinfo=timezone.utc)
+    if now.tzinfo is not None:
+        last_autoreply = last_autoreply.astimezone(now.tzinfo)
+
+    return last_autoreply < period_start
+
+
+def extract_message_payload(
+    message: Message,
+) -> tuple[str, str | None, dict[str, Any] | None]:
+    """
+    Повертає (content_type, text_or_caption, attachment_dict | None)
+    відповідно до ENUM таблиці `messages` та полів таблиці `attachments`.
+    """
+    text = message.text if message.text is not None else message.caption
+
+    if message.text is not None:
+        return "text", text, None
+
+    if message.photo:
+        photo = message.photo[-1]
+        return "photo", text, {
+            "file_id": photo.file_id,
+            "file_unique_id": photo.file_unique_id,
+            "file_name": None,
+            "mime_type": "image/jpeg",
+            "file_size": photo.file_size,
+        }
+
+    if message.document:
+        doc = message.document
+        return "document", text, {
+            "file_id": doc.file_id,
+            "file_unique_id": doc.file_unique_id,
+            "file_name": doc.file_name,
+            "mime_type": doc.mime_type,
+            "file_size": doc.file_size,
+        }
+
+    if message.voice:
+        voice = message.voice
+        return "voice", text, {
+            "file_id": voice.file_id,
+            "file_unique_id": voice.file_unique_id,
+            "file_name": None,
+            "mime_type": voice.mime_type,
+            "file_size": voice.file_size,
+        }
+
+    if message.video:
+        video = message.video
+        return "video", text, {
+            "file_id": video.file_id,
+            "file_unique_id": video.file_unique_id,
+            "file_name": video.file_name,
+            "mime_type": video.mime_type,
+            "file_size": video.file_size,
+        }
+
+    if message.video_note:
+        vn = message.video_note
+        return "video_note", text, {
+            "file_id": vn.file_id,
+            "file_unique_id": vn.file_unique_id,
+            "file_name": None,
+            "mime_type": "video/mp4",
+            "file_size": vn.file_size,
+        }
+
+    if message.audio:
+        audio = message.audio
+        return "audio", text, {
+            "file_id": audio.file_id,
+            "file_unique_id": audio.file_unique_id,
+            "file_name": audio.file_name,
+            "mime_type": audio.mime_type,
+            "file_size": audio.file_size,
+        }
+
+    if message.sticker:
+        st = message.sticker
+        return "sticker", text, {
+            "file_id": st.file_id,
+            "file_unique_id": st.file_unique_id,
+            "file_name": None,
+            "mime_type": None,
+            "file_size": st.file_size,
+        }
+
+    if message.animation:
+        anim = message.animation
+        return "animation", text, {
+            "file_id": anim.file_id,
+            "file_unique_id": anim.file_unique_id,
+            "file_name": anim.file_name,
+            "mime_type": anim.mime_type,
+            "file_size": anim.file_size,
+        }
+
+    if message.location:
+        return "location", text, None
+    if message.venue:
+        return "venue", text, None
+    if message.contact:
+        return "contact", text, None
+
+    return "other", text, None
+
+async def set_safe_reaction(
+    bot: Bot,
+    chat_id: int,
+    message_id: int | None,
+    emoji: str,
+) -> None:
+    """Ставить реакцію на повідомлення користувача (👍 або 👀), ігноруючи помилки API."""
+    if not message_id:
+        return
+    try:
+        await bot.set_message_reaction(
+            chat_id=chat_id,
+            message_id=message_id,
+            reaction=[ReactionTypeEmoji(emoji=emoji)],
+        )
+    except TelegramBadRequest:
+        pass

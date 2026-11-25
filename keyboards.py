@@ -1,0 +1,359 @@
+import html
+from typing import Any
+
+from aiogram import Bot
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+from callbacks import (
+    LangCallback,
+    MenuCallback,
+    ProfileCallback,
+    TicketCardCallback,
+    UserTicketCallback,
+)
+from config import ALERT_GROUP_ID, ALERT_TOPIC_ID, SUPPORT_GROUP_ID
+from database import ACTIVE_TICKET_STATES, Database
+from texts import TEXTS
+
+
+def get_language_keyboard(source: str = "start"):
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🇬🇧 English", callback_data=LangCallback(code="en", source=source))
+    builder.button(text="🇸🇰 Slovenčina", callback_data=LangCallback(code="sk", source=source))
+    builder.adjust(2)
+    return builder.as_markup()
+
+
+def get_main_menu_keyboard(lang: str):
+    t = TEXTS[lang]
+    builder = InlineKeyboardBuilder()
+    builder.button(text=t["btn_new_ticket"], callback_data=MenuCallback(action="new_ticket"))
+    builder.button(text=t["btn_profile"], callback_data=MenuCallback(action="profile"))
+    builder.button(text=t["btn_guides"], callback_data=MenuCallback(action="guides"))
+    builder.button(text=t["btn_links"], callback_data=MenuCallback(action="links"))
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def get_profile_keyboard(lang: str):
+    t = TEXTS[lang]
+    builder = InlineKeyboardBuilder()
+    builder.button(text=t["btn_prof_lang"], callback_data=ProfileCallback(action="language"))
+    builder.button(text=t["btn_prof_name"], callback_data=ProfileCallback(action="edit_name"))
+    builder.button(text=t["btn_prof_last_ticket"], callback_data=ProfileCallback(action="last_ticket"))
+    builder.button(text=t["btn_back_menu"], callback_data=MenuCallback(action="back_menu"))
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def get_back_to_menu_keyboard(lang: str):
+    builder = InlineKeyboardBuilder()
+    builder.button(text=TEXTS[lang]["btn_back_menu"], callback_data=MenuCallback(action="back_menu"))
+    return builder.as_markup()
+
+
+def get_back_to_profile_keyboard(lang: str):
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text=TEXTS[lang]["btn_back_profile"],
+        callback_data=ProfileCallback(action="back_profile"),
+    )
+    return builder.as_markup()
+
+
+def get_user_resolve_keyboard(lang: str, ticket_id: int):
+    """Кнопка під відповіддю сапорту, щоб користувач міг сам підтвердити вирішення (* -> resolved)."""
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text=TEXTS[lang]["btn_confirm_resolved"],
+        callback_data=UserTicketCallback(ticket_id=ticket_id, action="confirm_resolved"),
+    )
+    return builder.as_markup()
+
+
+def get_ticket_card_keyboard(ticket_id: int, is_assigned: bool, state: str):
+    # Архівований тікет більше не можна відкривати чи перепризначати
+    if state == "archived":
+        return None
+
+    builder = InlineKeyboardBuilder()
+    is_open = state in ACTIVE_TICKET_STATES
+
+    if is_assigned:
+        builder.button(
+            text="🤝 Give ticket",
+            callback_data=TicketCardCallback(ticket_id=ticket_id, action="give"),
+        )
+    else:
+        builder.button(
+            text="🙋‍♂️ Take ticket",
+            callback_data=TicketCardCallback(ticket_id=ticket_id, action="take"),
+        )
+
+    if is_open:
+        builder.button(
+            text="🔒 Close ticket",
+            callback_data=TicketCardCallback(ticket_id=ticket_id, action="close"),
+        )
+    else:
+        builder.button(
+            text="🔓 Open ticket",
+            callback_data=TicketCardCallback(ticket_id=ticket_id, action="open"),
+        )
+
+    builder.adjust(1, 1)
+    return builder.as_markup()
+
+
+def render_ticket_card_text(
+    ticket: dict[str, Any],
+    user: dict[str, Any] | None,
+    username: str = "—",
+) -> str:
+    first_name = (user or {}).get("first_name") or ""
+    last_name = (user or {}).get("last_name") or ""
+    full_name = f"{first_name} {last_name}".strip() or "Unknown"
+    lang = ((user or {}).get("lang") or "en").upper()
+    is_unreachable = (user or {}).get("unreachable_at") is not None
+
+    state = ticket["state"]
+    if state in ACTIVE_TICKET_STATES:
+        status_label = f"🟢 {state.upper()}"
+    elif state == "resolved":
+        status_label = "🔴 RESOLVED"
+    else:
+        status_label = "📦 ARCHIVED"
+
+    assignee_id = ticket.get("support_assignee_nickname")
+    assigned_label = (
+        f'<a href="tg://user?id={assignee_id}">Agent {assignee_id}</a>'
+        if assignee_id
+        else "<i>Unassigned</i>"
+    )
+
+    reachability_line = (
+        "\n• <b>Reachability:</b> ⚠️ <b>Unreachable (blocked bot)</b>"
+        if is_unreachable
+        else ""
+    )
+
+    return (
+        f"🎫 <b>Support Ticket #{ticket['ticket_id']}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>State:</b> {status_label}\n"
+        f"• <b>Assigned:</b> {assigned_label}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>User:</b> {html.escape(full_name)}\n"
+        f"• <b>ID:</b> <code>{ticket['user_id']}</code> ({html.escape(username)})\n"
+        f"• <b>Language:</b> {lang}"
+        f"{reachability_line}"
+    )
+
+
+async def update_ticket_card(
+    bot: Bot,
+    db: Database,
+    ticket_id: int,
+    username: str = "—",
+) -> None:
+    ticket = await db.get_ticket(ticket_id)
+    if not ticket or not ticket.get("card_message_id"):
+        return
+
+    user = await db.get_user(ticket["user_id"])
+    is_assigned = ticket.get("support_assignee_nickname") is not None
+
+    try:
+        await bot.edit_message_text(
+            chat_id=SUPPORT_GROUP_ID,
+            message_id=ticket["card_message_id"],
+            text=render_ticket_card_text(ticket, user, username=username),
+            reply_markup=get_ticket_card_keyboard(
+                ticket_id=ticket_id,
+                is_assigned=is_assigned,
+                state=ticket["state"],
+            ),
+        )
+    except TelegramBadRequest:
+        pass
+
+
+def get_user_reopen_keyboard(lang: str, ticket_id: int):
+    """Кнопка Reopen під повідомленням 'Ticket #123 resolved'."""
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text=TEXTS[lang]["btn_reopen_ticket"],
+        callback_data=UserTicketCallback(ticket_id=ticket_id, action="reopen"),
+    )
+    return builder.as_markup()
+
+
+def get_guides_keyboard(lang: str):
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="⚙️ How to register at userpanel.pcklub.sk ⚙️",
+        url="https://j13.sk/language/en/pc-klub-3/registration-on-userpanel/",
+    )
+    builder.button(
+        text="💻 How to find out the MAC address of a computer 💻",
+        url="https://j13.sk/language/en/pc-klub-3/how-to-find-a-mac-address/",
+    )
+    builder.button(
+        text="📲 How to find the MAC address of a phone 📲",
+        url="https://j13.sk/language/en/mac-address-phone/",
+    )
+    builder.button(
+        text="📶 How to connect WiFi on the phone 📶",
+        url="https://j13.sk/language/en/pc-klub-3/connecting-wi-fi-to-your-phone/",
+    )
+    builder.button(
+        text="📄 How to pay for OZ 📄",
+        url="https://j13.sk/language/en/payment/",
+    )
+    builder.button(
+        text=TEXTS[lang]["btn_back_menu"],
+        callback_data=MenuCallback(action="back_menu"),
+    )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def get_links_keyboard(lang: str):
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="📜 Operating rules of network ❗️",
+        url="https://j13.sk/language/en/pc-klub-3/operating-rules-of-the-network/",
+    )
+    builder.button(
+        text="🎥 Sign up for the film 🎬",
+        url="https://rezervacie.j13.sk/frontend/",
+    )
+    builder.button(
+        text="🎮 Reservation system for relax or gym rooms 💪",
+        url="https://rezervacie.j13.sk/frontend/",
+    )
+    builder.button(
+        text="Email Addresses",
+        callback_data=MenuCallback(action="email_addresses"),
+    )
+    builder.button(
+        text="🤖 Student Police Chatbot 🤖",
+        url="https://t.me/SPolicia_J13_Bot",
+    )
+    builder.button(
+        text="🏠 Student Council Chatbot 🏠",
+        url="https://t.me/SR_J13_bot",
+    )
+    builder.button(
+        text="🖨 Print-bot 🖨",
+        url="https://t.me/Print_J13_PCklub_bot",
+    )
+    builder.button(
+        text="📰 News J13 📰",
+        url="https://t.me/oznamy_j13",
+    )
+    builder.button(
+        text=TEXTS[lang]["btn_back_menu"],
+        callback_data=MenuCallback(action="back_menu"),
+    )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def get_back_to_links_keyboard(lang: str):
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text=TEXTS[lang]["btn_back_links"],
+        callback_data=MenuCallback(action="links"),
+    )
+    return builder.as_markup()
+
+
+def get_write_to_pcklub_keyboard(lang: str):
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text=TEXTS[lang]["btn_new_ticket"],
+        callback_data=MenuCallback(action="new_ticket"),
+    )
+    return builder.as_markup()
+
+
+def build_topic_url(topic_id: int) -> str:
+    clean_group_id = str(SUPPORT_GROUP_ID).replace("-100", "", 1)
+    return f"https://t.me/c/{clean_group_id}/{topic_id}"
+
+
+async def sync_ticket_alert(bot: Bot, db: Database, ticket_id: int) -> None:
+    if not ALERT_GROUP_ID or not ALERT_TOPIC_ID:
+        return
+
+    ticket = await db.get_ticket(ticket_id)
+    if not ticket or not ticket.get("topic_id"):
+        return
+
+    user = await db.get_user(ticket["user_id"])
+    user_name = (
+        f"{user['first_name']} {user['last_name']}"
+        if user
+        else f"User {ticket['user_id']}"
+    )
+
+    state = ticket["state"]
+    assignee_id = ticket.get("support_assignee_nickname")
+
+    agent_label = "Unassigned"
+    if assignee_id:
+        try:
+            member = await bot.get_chat_member(SUPPORT_GROUP_ID, assignee_id)
+            u = member.user
+            agent_label = f"@{u.username}" if u.username else u.full_name
+        except TelegramBadRequest:
+            agent_label = f"ID {assignee_id}"
+
+    status_map = {
+        "new": "🆕 <b>New ticket</b> (waiting for agent)",
+        "open": f"🟢 <b>In progress</b> — taken by <b>{html.escape(agent_label)}</b>",
+        "waiting_for_user": f"💬 <b>Waiting for user</b> — agent: <b>{html.escape(agent_label)}</b>",
+        "resolved": f"🔴 <b>Resolved</b> (agent: {html.escape(agent_label)})",
+        "archived": "📦 <b>Archived</b>",
+    }
+
+    text = (
+        f"🎫 <b>Ticket #{ticket_id}</b> — {html.escape(user_name)}\n"
+        f"Status: {status_map.get(state, state)}"
+    )
+
+    builder = InlineKeyboardBuilder()
+    if state != "archived":
+        builder.button(
+            text=f"➡️ Open ticket #{ticket_id}",
+            url=build_topic_url(ticket["topic_id"]),
+        )
+    markup = builder.as_markup() if state != "archived" else None
+
+    alert_msg_id = ticket.get("alert_message_id")
+    if alert_msg_id:
+        try:
+            await bot.edit_message_text(
+                chat_id=ALERT_GROUP_ID,
+                message_id=alert_msg_id,
+                text=text,
+                reply_markup=markup,
+            )
+            return
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+
+    try:
+        sent = await bot.send_message(
+            chat_id=ALERT_GROUP_ID,
+            message_thread_id=ALERT_TOPIC_ID,
+            text=text,
+            reply_markup=markup,
+            disable_notification=(state != "new"),
+        )
+        await db.set_alert_message(ticket_id, sent.message_id)
+    except TelegramBadRequest:
+        pass

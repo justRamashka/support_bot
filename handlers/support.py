@@ -1,0 +1,565 @@
+import html
+from datetime import datetime, timedelta, timezone
+
+from aiogram import Bot, F, Router
+from aiogram.enums import ContentType
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.filters import Command, CommandObject
+from aiogram.types import CallbackQuery, Message
+
+from callbacks import TicketCardCallback
+from config import SUPPORT_GROUP_ID, TICKET_REOPEN_DAYS
+from database import CLOSED_TICKET_STATES, Database
+from keyboards import (
+    get_user_reopen_keyboard,
+    get_user_resolve_keyboard,
+    sync_ticket_alert,
+    update_ticket_card,
+)
+from texts import TEXTS
+from utils import (
+    extract_message_payload,
+    format_agent_name,
+    format_ban_until,
+    parse_ban_duration,
+    set_safe_reaction,
+)
+
+import asyncio
+from collections import defaultdict
+
+_ticket_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+router = Router(name="support")
+router.message.filter(F.chat.id == SUPPORT_GROUP_ID)
+router.edited_message.filter(F.chat.id == SUPPORT_GROUP_ID)
+router.callback_query.filter(F.message.chat.id == SUPPORT_GROUP_ID)
+
+COPYABLE_CONTENT_TYPES = {
+    ContentType.TEXT,
+    ContentType.PHOTO,
+    ContentType.DOCUMENT,
+    ContentType.VIDEO,
+    ContentType.AUDIO,
+    ContentType.VOICE,
+    ContentType.VIDEO_NOTE,
+    ContentType.STICKER,
+    ContentType.ANIMATION,
+    ContentType.LOCATION,
+    ContentType.VENUE,
+    ContentType.CONTACT,
+}
+
+
+# 1. ХЕЛПЕР: позначає юзера unreachable, пише лог user_blocked_bot, оновлює картку й топік
+async def mark_user_blocked_and_notify(
+    bot: Bot,
+    db: Database,
+    ticket_id: int | None,
+    topic_id: int | None,
+    target_user_id: int,
+    error_text: str,
+) -> None:
+    await db.set_user_unreachable(
+        target_user_id,
+        unreachable=True,
+        ticket_id=ticket_id,
+        details={"error": error_text},
+    )
+    if ticket_id is not None:
+        await update_ticket_card(bot, db, ticket_id)
+
+    if topic_id:
+        try:
+            await bot.send_message(
+                chat_id=SUPPORT_GROUP_ID,
+                message_thread_id=topic_id,
+                text="🚫 <i>User blocked the bot and is now marked as unreachable.</i>",
+            )
+        except TelegramBadRequest:
+            pass
+
+
+async def resolve_ticket_context(
+    message: Message,
+    db: Database,
+) -> tuple[int | None, dict | None]:
+    """Повертає (user_id, ticket_dict | None) за топіком або reply-повідомленням."""
+    if message.message_thread_id:
+        ticket = await db.get_ticket_by_topic(message.message_thread_id)
+        if ticket:
+            return ticket["user_id"], ticket
+    if message.reply_to_message:
+        msg_record = await db.get_message_by_tg(
+            SUPPORT_GROUP_ID,
+            message.reply_to_message.message_id,
+        )
+        if msg_record:
+            ticket = await db.get_ticket(msg_record["ticket_id"])
+            return msg_record["user_id"], ticket
+    return None, None
+
+
+# 2. КАРТКА ТІКЕТА (Take / Give / Close / Open)
+# 2. КАРТКА ТІКЕТА (Take / Give / Close / Open)
+@router.callback_query(TicketCardCallback.filter())
+async def on_ticket_card_action(
+    callback: CallbackQuery,
+    callback_data: TicketCardCallback,
+    bot: Bot,
+    db: Database,
+) -> None:
+    async with _ticket_locks[callback_data.ticket_id]:
+        ticket = await db.get_ticket(callback_data.ticket_id)
+        if not ticket:
+            await callback.answer("Ticket not found.", show_alert=True)
+            return
+
+        ticket_id = ticket["ticket_id"]
+        topic_id = ticket["topic_id"]
+        target_user_id = ticket["user_id"]
+        action = callback_data.action
+        agent = callback.from_user
+        agent_name = format_agent_name(agent)
+        user_record = await db.get_user(target_user_id)
+
+        if action == "take":
+            if ticket.get("support_assignee_nickname") is not None:
+                await callback.answer("Ticket is already assigned.")
+                return
+
+            await db.assign_ticket(ticket_id, agent.id)
+            await update_ticket_card(bot, db, ticket_id)
+            await sync_ticket_alert(bot, db, ticket_id)
+
+            seen_messages = await db.mark_ticket_messages_seen(ticket_id)
+            for msg in seen_messages:
+                await set_safe_reaction(bot, target_user_id, msg.get("user_chat_msg_id"), "👀")
+
+            if user_record:
+                lang = user_record["lang"]
+                try:
+                    await bot.send_message(
+                        chat_id=target_user_id,
+                        text=TEXTS[lang]["ticket_taken_notify"],
+                    )
+                except TelegramForbiddenError as exc:
+                    await mark_user_blocked_and_notify(
+                        bot, db, ticket_id, topic_id, target_user_id, str(exc)
+                    )
+                except TelegramBadRequest:
+                    pass
+
+            await callback.answer(f"Assigned to {agent_name}")
+
+        elif action == "give":
+            await db.unassign_ticket(ticket_id, actor_tg_id=agent.id)
+            await update_ticket_card(bot, db, ticket_id)
+            await sync_ticket_alert(bot, db, ticket_id)
+            await callback.answer("Ticket unassigned (returned to queue)")
+
+        elif action == "close":
+            await db.change_ticket_state(
+                ticket_id,
+                "resolved",
+                actor_type="support",
+                actor_tg_id=agent.id,
+            )
+            await update_ticket_card(bot, db, ticket_id)
+            await sync_ticket_alert(bot, db, ticket_id)
+
+            if topic_id:
+                try:
+                    await bot.close_forum_topic(
+                        chat_id=SUPPORT_GROUP_ID,
+                        message_thread_id=topic_id,
+                    )
+                except TelegramBadRequest:
+                    pass
+
+            if user_record:
+                lang = user_record["lang"]
+                try:
+                    await bot.send_message(
+                        chat_id=target_user_id,
+                        text=TEXTS[lang]["ticket_resolved_notify"].format(ticket_id=ticket_id),
+                        reply_markup=get_user_reopen_keyboard(lang, ticket_id),
+                    )
+                except TelegramForbiddenError as exc:
+                    await mark_user_blocked_and_notify(
+                        bot, db, ticket_id, topic_id, target_user_id, str(exc)
+                    )
+                except TelegramBadRequest:
+                    pass
+
+            await callback.answer("Ticket closed")
+
+        elif action == "open":
+            if ticket["state"] == "archived":
+                await update_ticket_card(bot, db, ticket_id)
+                await callback.answer("Archived tickets cannot be reopened.", show_alert=True)
+                return
+
+            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+            last_mod: datetime = ticket["last_state_modification"]
+            if ticket["state"] == "resolved" and (now_utc - last_mod) > timedelta(days=TICKET_REOPEN_DAYS):
+                await db.change_ticket_state(
+                    ticket_id,
+                    "archived",
+                    actor_type="system",
+                )
+                await update_ticket_card(bot, db, ticket_id)
+                await sync_ticket_alert(bot, db, ticket_id)
+                await callback.answer(
+                    f"Cannot reopen: more than {TICKET_REOPEN_DAYS} days passed. Ticket archived.",
+                    show_alert=True,
+                )
+                return
+
+            active = await db.get_active_ticket(target_user_id)
+            if active and active["ticket_id"] != ticket_id:
+                await callback.answer(
+                    f"User already has another active ticket (#{active['ticket_id']}).",
+                    show_alert=True,
+                )
+                return
+
+            await db.change_ticket_state(
+                ticket_id,
+                "open",
+                actor_type="support",
+                actor_tg_id=agent.id,
+            )
+            await update_ticket_card(bot, db, ticket_id)
+            await sync_ticket_alert(bot, db, ticket_id)
+
+            if topic_id:
+                try:
+                    await bot.reopen_forum_topic(
+                        chat_id=SUPPORT_GROUP_ID,
+                        message_thread_id=topic_id,
+                    )
+                except TelegramBadRequest:
+                    pass
+
+            if user_record:
+                lang = user_record["lang"]
+                try:
+                    await bot.send_message(
+                        chat_id=target_user_id,
+                        text=TEXTS[lang]["ticket_reopened_notify"].format(ticket_id=ticket_id),
+                    )
+                except TelegramForbiddenError as exc:
+                    await mark_user_blocked_and_notify(
+                        bot, db, ticket_id, topic_id, target_user_id, str(exc)
+                    )
+                except TelegramBadRequest:
+                    pass
+
+            await callback.answer("Ticket reopened")
+
+
+
+
+# 3. КОМАНДИ /ban ТА /unban
+@router.message(Command("ban"))
+async def cmd_support_ban(
+    message: Message,
+    command: CommandObject,
+    bot: Bot,
+    db: Database,
+) -> None:
+    target_user_id, ticket = await resolve_ticket_context(message, db)
+    if not target_user_id:
+        await message.reply("⚠️ Use this command inside a ticket topic or reply to a ticket message.")
+        return
+
+    if not command.args:
+        await message.reply("⚠️ Usage: <code>/ban &lt;1h|7d|perm&gt; &lt;reason&gt;</code>")
+        return
+
+    parts = command.args.split(maxsplit=1)
+    raw_duration = parts[0]
+    reason = parts[1].strip() if len(parts) > 1 else "No reason provided"
+
+    ok, until, label = parse_ban_duration(raw_duration)
+    if not ok:
+        await message.reply("⚠️ Invalid duration. Allowed values: <code>1h</code>, <code>7d</code>, <code>perm</code>.")
+        return
+
+    await db.block_user(
+        target_user_id,
+        until=until,
+        reason=reason,
+        actor_tg_id=message.from_user.id,
+    )
+    await message.reply(
+        f"🚫 User <code>{target_user_id}</code> banned (<b>{label}</b>).\n"
+        f"Reason: {html.escape(reason)}"
+    )
+
+    user_record = await db.get_user(target_user_id)
+    if user_record:
+        lang = user_record["lang"]
+        ticket_id = ticket["ticket_id"] if ticket else None
+        topic_id = ticket["topic_id"] if ticket else message.message_thread_id
+        try:
+            await bot.send_message(
+                chat_id=target_user_id,
+                text=TEXTS[lang]["banned"].format(
+                    duration=format_ban_until(until),
+                    reason=html.escape(reason),
+                ),
+            )
+        except TelegramForbiddenError as exc:
+            await mark_user_blocked_and_notify(
+                bot, db, ticket_id, topic_id, target_user_id, str(exc)
+            )
+        except TelegramBadRequest:
+            pass
+
+
+@router.message(Command("unban"))
+async def cmd_support_unban(message: Message, bot: Bot, db: Database) -> None:
+    target_user_id, ticket = await resolve_ticket_context(message, db)
+    if not target_user_id:
+        await message.reply("⚠️ Use this command inside a ticket topic or reply to a ticket message.")
+        return
+
+    user_record = await db.get_user(target_user_id)
+    if not user_record or user_record.get("ban_until") is None:
+        await message.reply(f"ℹ️ User <code>{target_user_id}</code> is not banned.")
+        return
+
+    await db.unblock_user(target_user_id, actor_tg_id=message.from_user.id)
+    await message.reply(f"✅ User <code>{target_user_id}</code> has been unbanned.")
+
+    lang = user_record["lang"]
+    ticket_id = ticket["ticket_id"] if ticket else None
+    topic_id = ticket["topic_id"] if ticket else message.message_thread_id
+    try:
+        await bot.send_message(chat_id=target_user_id, text=TEXTS[lang]["unbanned"])
+    except TelegramForbiddenError as exc:
+        await mark_user_blocked_and_notify(
+            bot, db, ticket_id, topic_id, target_user_id, str(exc)
+        )
+    except TelegramBadRequest:
+        pass
+
+
+@router.message(Command("del"))
+async def cmd_support_del(message: Message, bot: Bot, db: Database) -> None:
+    if not message.reply_to_message:
+        await message.reply("⚠️ Reply to the message you want to delete for both sides.")
+        return
+
+    support_msg_id = message.reply_to_message.message_id
+    topic_id = message.message_thread_id
+    ticket = await db.get_ticket_by_topic(topic_id) if topic_id else None
+
+    if ticket and support_msg_id == ticket.get("card_message_id"):
+        await message.reply("⚠️ The ticket card cannot be deleted.")
+        return
+
+    msg_record = await db.get_message_by_tg(SUPPORT_GROUP_ID, support_msg_id)
+    if not msg_record or msg_record.get("deleted_at") is not None or not msg_record.get("user_chat_msg_id"):
+        await message.reply("⚠️ This message is not linked to the user's chat or is already deleted.")
+        return
+
+    user_chat_id = msg_record["user_id"]
+    user_msg_id = msg_record["user_chat_msg_id"]
+
+    try:
+        await bot.delete_message(chat_id=user_chat_id, message_id=user_msg_id)
+    except TelegramBadRequest as exc:
+        await message.reply(
+            f"⚠️ Failed to delete message in user's chat (it may be older than 48h or user blocked the bot): "
+            f"<code>{html.escape(str(exc))}</code>"
+        )
+        return
+
+    await db.delete_message(
+        msg_record["message_id"],
+        actor_type="support",
+        actor_tg_id=message.from_user.id,
+    )
+
+    try:
+        await bot.delete_message(chat_id=SUPPORT_GROUP_ID, message_id=support_msg_id)
+    except TelegramBadRequest:
+        pass
+
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
+
+
+@router.message(Command("note"))
+async def cmd_support_note(message: Message, command: CommandObject) -> None:
+    if not command.args:
+        await message.reply("⚠️ Usage: <code>/note &lt;internal note text&gt;</code>")
+        return
+    await message.reply("📝 <i>Internal note saved (not sent to user).</i>")
+
+# 4. ПЕРЕСИЛАННЯ ВІДПОВІДІ САПОРТУ ЮЗЕРУ
+@router.message(F.content_type.in_(COPYABLE_CONTENT_TYPES))
+async def relay_support_to_user(message: Message, bot: Bot, db: Database) -> None:
+    if message.from_user and message.from_user.is_bot:
+        return
+    if message.text and message.text.startswith("/"):
+        return
+
+    topic_id = message.message_thread_id
+    ticket = await db.get_ticket_by_topic(topic_id) if topic_id else None
+    if not ticket:
+        return
+
+    if ticket["state"] in CLOSED_TICKET_STATES:
+        await message.reply(
+            "⚠️ This ticket is <b>closed</b>. Click <b>Open ticket</b> on the card above before replying."
+        )
+        return
+
+    ticket_id = ticket["ticket_id"]
+    target_user_id = ticket["user_id"]
+    agent_id = message.from_user.id if message.from_user else None
+    user_record = await db.get_user(target_user_id)
+    user_lang = user_record["lang"] if user_record else "en"
+
+    content_type, text, attachment = extract_message_payload(message)
+    db_msg_id = await db.register_message(
+        ticket_id=ticket_id,
+        user_id=target_user_id,
+        direction="to_user",
+        content_type=content_type,
+        text=text,
+        status="pending",
+        topic_msg_id=message.message_id,
+        actor_tg_id=agent_id,
+    )
+    if attachment:
+        await db.add_attachment(message_id=db_msg_id, **attachment)
+
+    try:
+        # 1. Якщо тікет ще новий або без призначеного агента — спочатку беремо в роботу (new -> open)
+        if (ticket["state"] == "new" or ticket.get("support_assignee_nickname") is None) and agent_id:
+            await db.assign_ticket(ticket_id, agent_id)
+
+            seen_messages = await db.mark_ticket_messages_seen(ticket_id)
+            for msg in seen_messages:
+                await set_safe_reaction(bot, target_user_id, msg.get("user_chat_msg_id"), "👀")
+
+            if user_record:
+                try:
+                    await bot.send_message(
+                        chat_id=target_user_id,
+                        text=TEXTS[user_lang]["ticket_taken_notify"],
+                    )
+                except TelegramBadRequest:
+                    pass
+
+            ticket["state"] = "open"
+
+        # 2. Тепер пересилаємо саму відповідь сапорту з кнопкою
+        copied = await bot.copy_message(
+            chat_id=target_user_id,
+            from_chat_id=SUPPORT_GROUP_ID,
+            message_id=message.message_id,
+            reply_markup=get_user_resolve_keyboard(user_lang, ticket_id),
+        )
+        await db.update_message(
+            db_msg_id,
+            status="delivered",
+            user_chat_msg_id=copied.message_id,
+        )
+
+        # Переводимо повідомлення у статус 'answered' після відповіді сапорту
+        await db.mark_ticket_messages_answered(ticket_id)
+
+        # Переводимо повідомлення у статус 'answered' після відповіді сапорту
+        await db.mark_ticket_messages_answered(ticket_id)
+
+        # Перехід open -> waiting_for_user
+        if ticket["state"] == "open":
+            await db.change_ticket_state(
+                ticket_id,
+                "waiting_for_user",
+                actor_type="support",
+                actor_tg_id=agent_id,
+            )
+            await update_ticket_card(bot, db, ticket_id)
+            await sync_ticket_alert(bot, db, ticket_id)
+
+    except TelegramForbiddenError as exc:
+        await mark_user_blocked_and_notify(
+            bot, db, ticket_id, topic_id, target_user_id, str(exc)
+        )
+
+    except TelegramBadRequest as exc:
+        await db.add_log(
+            actor_type="system",
+            action="message_delivery_failed",
+            ticket_id=ticket_id,
+            message_id=db_msg_id,
+            target_user_id=target_user_id,
+            details={"error": str(exc)},
+            level="error",
+        )
+        await message.reply(f"⚠️ Failed to deliver message to user: {html.escape(str(exc))}")
+# 5. СИНХРОНІЗАЦІЯ РЕДАГУВАННЯ ПОВІДОМЛЕННЯ САПОРТУ
+@router.edited_message()
+async def sync_support_edit_to_user(
+    edited_message: Message,
+    bot: Bot,
+    db: Database,
+) -> None:
+    if edited_message.text and edited_message.text.startswith("/"):
+        return
+
+    msg_record = await db.get_message_by_tg(SUPPORT_GROUP_ID, edited_message.message_id)
+    if not msg_record or msg_record.get("deleted_at") is not None or not msg_record.get("user_chat_msg_id"):
+        return
+
+    target_user_id = msg_record["user_id"]
+    target_msg_id = msg_record["user_chat_msg_id"]
+    ticket_id = msg_record["ticket_id"]
+    new_text = edited_message.text if edited_message.text is not None else edited_message.caption
+
+    user_record = await db.get_user(target_user_id)
+    user_lang = user_record["lang"] if user_record else "en"
+
+    try:
+        if edited_message.text is not None:
+            await bot.edit_message_text(
+                chat_id=target_user_id,
+                message_id=target_msg_id,
+                text=edited_message.text,
+                entities=edited_message.entities,
+                parse_mode=None,
+                reply_markup=get_user_resolve_keyboard(user_lang, ticket_id),
+            )
+        elif edited_message.caption is not None:
+            await bot.edit_message_caption(
+                chat_id=target_user_id,
+                message_id=target_msg_id,
+                caption=edited_message.caption,
+                caption_entities=edited_message.caption_entities,
+                parse_mode=None,
+                reply_markup=get_user_resolve_keyboard(user_lang, ticket_id),
+            )
+
+        await db.update_message(
+            msg_record["message_id"],
+            text=new_text,
+            actor_type="support",
+            actor_tg_id=edited_message.from_user.id if edited_message.from_user else None,
+        )
+    except TelegramForbiddenError as exc:
+        ticket = await db.get_ticket(ticket_id)
+        topic_id = ticket["topic_id"] if ticket else edited_message.message_thread_id
+        await mark_user_blocked_and_notify(
+            bot, db, ticket_id, topic_id, target_user_id, str(exc)
+        )
+    except TelegramBadRequest:
+        pass

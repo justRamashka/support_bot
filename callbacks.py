@@ -1,0 +1,24 @@
+from aiogram.filters.callback_data import CallbackData
+
+
+class LangCallback(CallbackData, prefix="lang"):
+    code: str     # "en" | "sk"
+    source: str   # "start" | "profile"
+
+
+class MenuCallback(CallbackData, prefix="menu"):
+    action: str   # "new_ticket" | "profile" | "guides" | "links" | "back_menu"
+
+
+class ProfileCallback(CallbackData, prefix="profile"):
+    action: str   # "language" | "edit_name" | "last_ticket" | "back_profile"
+
+
+class TicketCardCallback(CallbackData, prefix="tcard"):
+    ticket_id: int
+    action: str   # "take" | "give" | "close" | "open"
+
+
+class UserTicketCallback(CallbackData, prefix="uticket"):
+    ticket_id: int
+    action: str   # "confirm_resolved"
