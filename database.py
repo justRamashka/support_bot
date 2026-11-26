@@ -885,3 +885,27 @@ class Database:
                 (tg_id, tg_id),
             )
             return await cur.fetchall()
+
+
+
+    async def list_tickets_for_topic_cleanup(self, cutoff_utc: datetime) -> list[dict[str, Any]]:
+        async with self.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(
+                    """
+                    SELECT t.*
+                    FROM tickets t
+                    WHERE t.state IN ('resolved', 'archived')
+                      AND t.topic_id IS NOT NULL
+                      AND t.created_at < %s
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM logs l
+                          WHERE l.ticket_id = t.ticket_id
+                            AND l.action = 'topic_deleted'
+                      )
+                    ORDER BY t.ticket_id ASC
+                    """,
+                    (cutoff_utc,),
+                )
+                return await cur.fetchall()

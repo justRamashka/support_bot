@@ -60,7 +60,7 @@ async def process_stale_tickets(bot: Bot, db: Database) -> None:
             except TelegramAPIError:
                 pass
 
-    # 2. Архівація: resolved -> archived через N днів (логується як ticket_state_changed)
+    # 2. Архівація: resolved -> archived через N днів (гілку в Telegram поки не видаляємо)
     archive_cutoff = now_utc - timedelta(days=TICKET_REOPEN_DAYS)
     stale_resolved = await db.list_stale_tickets("resolved", archive_cutoff)
 
@@ -68,16 +68,6 @@ async def process_stale_tickets(bot: Bot, db: Database) -> None:
         ticket_id = ticket["ticket_id"]
         await db.change_ticket_state(ticket_id, "archived", actor_type="system")
         await update_ticket_card(bot, db, ticket_id)
-
-        topic_id = ticket.get("topic_id")
-        if topic_id:
-            try:
-                await bot.delete_forum_topic(
-                    chat_id=SUPPORT_GROUP_ID,
-                    message_thread_id=topic_id,
-                )
-            except TelegramBadRequest:
-                pass
 
         alert_msg_id = ticket.get("alert_message_id")
         if alert_msg_id and ALERT_GROUP_ID:
@@ -88,6 +78,34 @@ async def process_stale_tickets(bot: Bot, db: Database) -> None:
                 )
             except TelegramBadRequest:
                 pass
+
+    # 3. Очищення гілок за позаминулий місяць і старіших
+    first_of_this_month = now_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    first_of_prev_month = (first_of_this_month - timedelta(days=1)).replace(day=1)
+
+    old_tickets = await db.list_tickets_for_topic_cleanup(first_of_prev_month)
+    for ticket in old_tickets:
+        ticket_id = ticket["ticket_id"]
+        topic_id = ticket.get("topic_id")
+
+        if topic_id:
+            try:
+                await bot.delete_forum_topic(
+                    chat_id=SUPPORT_GROUP_ID,
+                    message_thread_id=topic_id,
+                )
+            except TelegramBadRequest:
+                # Гілка вже могла бути видалена вручну раніше
+                pass
+
+        await db.add_log(
+            actor_type="system",
+            action="topic_deleted",
+            ticket_id=ticket_id,
+            target_user_id=ticket["user_id"],
+            details={"topic_id": topic_id},
+        )
+        await asyncio.sleep(0.2)  # Захист від лімітів Telegram API при масовому видаленні 1-го числа
 
 
 async def ticket_lifecycle_worker(bot: Bot, db: Database, interval_seconds: int = 300) -> None:
