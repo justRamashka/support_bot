@@ -2,7 +2,11 @@ import asyncio
 import contextlib
 import logging
 import socket
+
 from utils import AlbumMiddleware
+
+import logging
+from config import BOT_TOKEN, DEBUG
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -88,7 +92,18 @@ async def verify_support_group_setup(bot: Bot) -> None:
 
 
 async def main() -> None:
-    logging.basicConfig(level=logging.INFO)
+    log_level = logging.DEBUG if DEBUG else logging.ERROR
+
+    logging.basicConfig(
+        level=log_level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+
+    # Опціонально: при DEBUG=1 приглушити спам від мережевих запитів polling,
+    # залишивши детальні логи тільки для коду нашого бота:
+    if DEBUG:
+        logging.getLogger("aiogram.event").setLevel(logging.INFO)
+
 
     db = Database()
     await db.connect()

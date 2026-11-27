@@ -21,3 +21,5 @@ ALERT_TOPIC_ID = int(os.getenv("ALERT_TOPIC_ID", "0"))
 
 SUPPORT_WORK_START_TIME = int(os.getenv("SUPPORT_WORK_START_TIME", "10"))
 SUPPORT_WORK_END_TIME = int(os.getenv("SUPPORT_WORK_END_TIME", "22"))
+
+DEBUG = os.getenv("DEBUG", "0").strip().lower() in ("1", "true", "yes", "on")
