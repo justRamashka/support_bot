@@ -63,13 +63,17 @@ def format_ban_until(ban_until: datetime | None) -> str:
 
 
 async def send_unregistered_warning(message: Message, state: FSMContext) -> None:
+    from keyboards import get_language_keyboard
+
     data = await state.get_data()
     lang = data.get("lang")
     if lang in ("en", "sk"):
         await message.answer(TEXTS[lang]["invalid_name"])
     else:
         await message.answer(
-            f"{TEXTS['en']['invalid_name']}\n{TEXTS['sk']['invalid_name']}"
+            f"⚠️ Please choose your language first / Najprv si vyberte jazyk.\n\n"
+            f"{TEXTS['choose_lang']}",
+            reply_markup=get_language_keyboard(source="start"),
         )
 
 
