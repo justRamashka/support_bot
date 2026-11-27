@@ -511,6 +511,126 @@ async def create_ticket_and_send_first_message(
     await maybe_send_offline_autoreply(message, db, ticket_id, lang)
 
 
+@router.message(Command("del"))
+async def cmd_user_del(
+    message: Message,
+    state: FSMContext,
+    bot: Bot,
+    db: Database,
+) -> None:
+    user_id = message.from_user.id
+    if not await db.is_registered(user_id):
+        await send_unregistered_warning(message, state)
+        return
+
+    user = await db.get_user(user_id)
+    lang = user["lang"] if user else "en"
+
+    if not message.reply_to_message:
+        await message.reply(TEXTS[lang]["del_reply_required"])
+        return
+
+    user_msg_id = message.reply_to_message.message_id
+    msg_record = await db.get_message_by_tg(user_id, user_msg_id)
+
+    if (
+        not msg_record
+        or msg_record.get("direction") != "to_support"
+        or msg_record.get("deleted_at") is not None
+        or not msg_record.get("topic_msg_id")
+    ):
+        await message.reply(TEXTS[lang]["del_not_own_or_missing"])
+        return
+
+    ticket = await db.get_ticket(msg_record["ticket_id"])
+    if not ticket or ticket["state"] in CLOSED_TICKET_STATES:
+        await message.reply(TEXTS[lang]["del_ticket_closed"])
+        return
+
+    try:
+        await bot.delete_message(
+            chat_id=SUPPORT_GROUP_ID,
+            message_id=msg_record["topic_msg_id"],
+        )
+    except TelegramBadRequest:
+        await message.reply(TEXTS[lang]["del_failed"])
+        return
+
+    await db.delete_message(
+        msg_record["message_id"],
+        actor_type="user",
+        actor_tg_id=user_id,
+    )
+
+    try:
+        await bot.delete_message(chat_id=user_id, message_id=user_msg_id)
+    except TelegramBadRequest:
+        pass
+
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
+
+
+@router.edited_message()
+async def sync_user_edit_to_support(
+    edited_message: Message,
+    bot: Bot,
+    db: Database,
+) -> None:
+    if not edited_message.from_user or edited_message.from_user.is_bot:
+        return
+    if edited_message.text and edited_message.text.startswith("/"):
+        return
+
+    user_id = edited_message.from_user.id
+    msg_record = await db.get_message_by_tg(user_id, edited_message.message_id)
+
+    if (
+        not msg_record
+        or msg_record.get("direction") != "to_support"
+        or msg_record.get("deleted_at") is not None
+        or not msg_record.get("topic_msg_id")
+    ):
+        return
+
+    ticket = await db.get_ticket(msg_record["ticket_id"])
+    if not ticket or ticket["state"] in CLOSED_TICKET_STATES:
+        return
+
+    topic_msg_id = msg_record["topic_msg_id"]
+    new_text = edited_message.text if edited_message.text is not None else edited_message.caption
+
+    try:
+        if edited_message.text is not None:
+            await bot.edit_message_text(
+                chat_id=SUPPORT_GROUP_ID,
+                message_id=topic_msg_id,
+                text=edited_message.text,
+                entities=edited_message.entities,
+                parse_mode=None,
+            )
+        elif edited_message.caption is not None:
+            await bot.edit_message_caption(
+                chat_id=SUPPORT_GROUP_ID,
+                message_id=topic_msg_id,
+                caption=edited_message.caption,
+                caption_entities=edited_message.caption_entities,
+                parse_mode=None,
+            )
+
+        await db.update_message(
+            msg_record["message_id"],
+            text=new_text,
+            actor_type="user",
+            actor_tg_id=user_id,
+        )
+    except TelegramBadRequest:
+        pass
+
+
+
 @router.message()
 async def handle_user_messages(
     message: Message,

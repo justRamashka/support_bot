@@ -73,6 +73,7 @@ def setup_routers() -> Router:
     # Роутер користувачів (працює лише в приватних повідомленнях)
     private_router = Router(name="private")
     private_router.message.filter(F.chat.type == ChatType.PRIVATE)
+    private_router.edited_message.filter(F.chat.type == ChatType.PRIVATE)
     private_router.callback_query.filter(F.message.chat.type == ChatType.PRIVATE)
     private_router.include_routers(
         user_auth.router,

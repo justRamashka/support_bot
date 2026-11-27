@@ -34,6 +34,7 @@ async def setup_bot_commands(bot: Bot) -> None:
         BotCommand(command="start", description="Choose language / Start registration"),
         BotCommand(command="help", description="Info about the bot"),
         BotCommand(command="new_ticket", description="Write to PCKlub"),
+        BotCommand(command="del", description="Delete your replied message"),
         BotCommand(command="profile", description="Open profile settings"),
         BotCommand(command="menu", description="Open the main menu"),
         BotCommand(command="cancel", description="Cancel the current action"),

@@ -32,12 +32,12 @@ TEXTS = {
         "/start — Choose language and register\n"
         "/help — Show this help message\n"
         "/new_ticket — Open a new support ticket\n"
+        "/del — Delete your replied message from the active ticket\n"
         "/profile — Open profile settings\n"
         "/menu — Open the main menu\n"
         "/cancel — Cancel the current action\n\n"
         "<i>Note: You must complete registration (first and last name) before using support features.</i>"
-    ),
-    "en": {
+    ),    "en": {
         "ask_first_name": (
             "Welcome to Support! 👋\n"
             "To get help we need your first name and last name.\n"
@@ -136,6 +136,10 @@ TEXTS = {
             "• <b>Reason:</b> {reason}"
         ),
         "unbanned": "✅ Your ban has been lifted. You can contact support again.",
+        "del_reply_required": "⚠️ Reply to your own message that you want to delete.",
+        "del_not_own_or_missing": "⚠️ You can only delete your own messages sent to support (or this message is already deleted).",
+        "del_ticket_closed": "⚠️ You cannot delete messages in a closed ticket.",
+        "del_failed": "⚠️ Failed to delete the message (it may be older than 48 hours).",
     },
     "sk": {
         "ask_first_name": (
@@ -236,5 +240,9 @@ TEXTS = {
             "• <b>Dôvod:</b> {reason}"
         ),
         "unbanned": "✅ Vaše blokovanie bolo zrušené. Môžete opäť kontaktovať podporu.",
+        "del_reply_required": "⚠️ Odpovedzte (Reply) na svoju správu, ktorú chcete vymazať.",
+        "del_not_own_or_missing": "⚠️ Môžete vymazať iba svoje vlastné správy odoslané podpore (alebo už bola vymazaná).",
+        "del_ticket_closed": "⚠️ Správy v uzavretom tikete nie je možné vymazať.",
+        "del_failed": "⚠️ Správu sa nepodarilo vymazať (môže byť staršia ako 48 hodín).",
     },
 }
