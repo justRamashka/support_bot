@@ -53,30 +53,38 @@ async def setup_bot_commands(bot: Bot) -> None:
         )
     except TelegramAPIError as exc:
         logging.warning("Failed to set support group commands: %s", exc)
+
+
+
+
 async def verify_support_group_setup(bot: Bot) -> None:
+    if not SUPPORT_GROUP_ID or SUPPORT_GROUP_ID == 0:
+        raise RuntimeError("SUPPORT_GROUP_ID is not configured (cannot be 0).")
+
     try:
         chat = await bot.get_chat(SUPPORT_GROUP_ID)
-        if not getattr(chat, "is_forum", False):
-            logging.warning(
-                "SUPPORT_GROUP_ID (%s) is NOT a forum supergroup! Topics will fail.",
-                SUPPORT_GROUP_ID,
-            )
-
-        me = await bot.me()
-        member = await bot.get_chat_member(SUPPORT_GROUP_ID, me.id)
-        if member.status not in ("administrator", "creator"):
-            logging.error(
-                "Bot is NOT an administrator in SUPPORT_GROUP_ID (%s)! "
-                "Grant admin rights with 'Manage Topics' permission.",
-                SUPPORT_GROUP_ID,
-            )
-        elif member.status == "administrator" and not getattr(member, "can_manage_topics", False):
-            logging.warning(
-                "Bot is admin in SUPPORT_GROUP_ID (%s), but lacks 'can_manage_topics' permission.",
-                SUPPORT_GROUP_ID,
-            )
     except TelegramAPIError as exc:
-        logging.error("Failed to verify SUPPORT_GROUP_ID (%s): %s", SUPPORT_GROUP_ID, exc)
+        raise RuntimeError(
+            f"Failed to access SUPPORT_GROUP_ID ({SUPPORT_GROUP_ID}): {exc}"
+        ) from exc
+
+    if not getattr(chat, "is_forum", False):
+        raise RuntimeError(
+            f"SUPPORT_GROUP_ID ({SUPPORT_GROUP_ID}) is NOT a forum supergroup! Enable Topics in group settings."
+        )
+
+    me = await bot.me()
+    member = await bot.get_chat_member(SUPPORT_GROUP_ID, me.id)
+    if member.status not in ("administrator", "creator"):
+        raise RuntimeError(
+            f"Bot is NOT an administrator in SUPPORT_GROUP_ID ({SUPPORT_GROUP_ID})!"
+        )
+    if member.status == "administrator" and not getattr(member, "can_manage_topics", False):
+        raise RuntimeError(
+            f"Bot is admin in SUPPORT_GROUP_ID ({SUPPORT_GROUP_ID}), but lacks 'Manage Topics' permission."
+        )
+
+
 
 
 async def main() -> None:

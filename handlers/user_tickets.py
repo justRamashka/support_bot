@@ -1,7 +1,7 @@
 import html
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
-
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
@@ -221,7 +221,10 @@ async def on_user_confirm_resolved(
         return
 
     if ticket["state"] in CLOSED_TICKET_STATES:
-        await callback.edit_message_reply_markup(reply_markup=None)
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except TelegramBadRequest:
+            pass
         await callback.answer(TEXTS[lang]["ticket_already_closed"], show_alert=True)
         return
 
@@ -274,7 +277,14 @@ async def on_user_reopen_ticket(
     user_id = callback.from_user.id
     user = await db.get_user(user_id)
     lang = user["lang"] if user else "en"
-
+    if await db.is_blocked(user_id):
+        ban_until = format_ban_until(user.get("ban_until")) if user else "—"
+        ban_reason = (user.get("ban_reason") or "—") if user else "—"
+        await callback.answer(
+            f"🚫 Banned ({ban_until}): {ban_reason}"[:200],
+            show_alert=True,
+        )
+        return
     ticket = await db.get_ticket(callback_data.ticket_id)
     if not ticket or ticket["user_id"] != user_id:
         await callback.answer("Ticket not found.", show_alert=True)
@@ -378,33 +388,59 @@ async def create_ticket_and_send_first_message(
         await message.answer(text=TEXTS[lang]["ticket_already_open"])
         return
 
-    topic_title = f"#{ticket_id} {user['first_name']} {user['last_name']} ({user_id})"
-    forum_topic = await bot.create_forum_topic(
-        chat_id=SUPPORT_GROUP_ID,
-        name=topic_title[:128],
-    )
-    topic_id = forum_topic.message_thread_id
-    username = f"@{message.from_user.username}" if message.from_user.username else "—"
+    topic_id: int | None = None
+    try:
+        topic_title = f"#{ticket_id} {user['first_name']} {user['last_name']} ({user_id})"
+        forum_topic = await bot.create_forum_topic(
+            chat_id=SUPPORT_GROUP_ID,
+            name=topic_title[:128],
+        )
+        topic_id = forum_topic.message_thread_id
+        username = f"@{message.from_user.username}" if message.from_user.username else "—"
 
-    ticket_preview = {
-        "ticket_id": ticket_id,
-        "topic_id": topic_id,
-        "user_id": user_id,
-        "state": "new",
-        "support_assignee_nickname": None,
-    }
+        ticket_preview = {
+            "ticket_id": ticket_id,
+            "topic_id": topic_id,
+            "user_id": user_id,
+            "state": "new",
+            "support_assignee_nickname": None,
+        }
 
-    card_msg = await bot.send_message(
-        chat_id=SUPPORT_GROUP_ID,
-        message_thread_id=topic_id,
-        text=render_ticket_card_text(ticket_preview, user, username=username),
-        reply_markup=get_ticket_card_keyboard(
+        card_msg = await bot.send_message(
+            chat_id=SUPPORT_GROUP_ID,
+            message_thread_id=topic_id,
+            text=render_ticket_card_text(ticket_preview, user, username=username),
+            reply_markup=get_ticket_card_keyboard(
+                ticket_id=ticket_id,
+                is_assigned=False,
+                state="new",
+            ),
+        )
+        await db.set_topic(ticket_id, topic_id, card_msg.message_id)
+    except TelegramAPIError as exc:
+        if topic_id is not None:
+            try:
+                await bot.delete_forum_topic(
+                    chat_id=SUPPORT_GROUP_ID,
+                    message_thread_id=topic_id,
+                )
+            except TelegramAPIError:
+                pass
+        await db.change_ticket_state(ticket_id, "archived", actor_type="system")
+        await db.add_log(
+            actor_type="system",
+            action="ticket_creation_failed",
             ticket_id=ticket_id,
-            is_assigned=False,
-            state="new",
-        ),
-    )
-    await db.set_topic(ticket_id, topic_id, card_msg.message_id)
+            target_user_id=user_id,
+            details={"error": str(exc)},
+            level="error",
+        )
+        await state.clear()
+        await message.answer(
+            "⚠️ Support chat is temporarily unavailable. Please try again later."
+        )
+        return
+
     await sync_ticket_alert(bot, db, ticket_id)
 
     try:

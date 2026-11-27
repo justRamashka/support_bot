@@ -397,10 +397,29 @@ async def cmd_support_del(message: Message, bot: Bot, db: Database) -> None:
 
 
 @router.message(Command("note"))
-async def cmd_support_note(message: Message, command: CommandObject) -> None:
-    if not command.args:
+async def cmd_support_note(
+    message: Message,
+    command: CommandObject,
+    db: Database,
+) -> None:
+    target_user_id, ticket = await resolve_ticket_context(message, db)
+    if not ticket:
+        await message.reply("⚠️ Use this command inside a ticket topic or reply to a ticket message.")
+        return
+
+    if not command.args or not command.args.strip():
         await message.reply("⚠️ Usage: <code>/note &lt;internal note text&gt;</code>")
         return
+
+    note_text = command.args.strip()
+    await db.add_log(
+        actor_type="support",
+        actor_tg_id=message.from_user.id if message.from_user else None,
+        action="internal_note",
+        ticket_id=ticket["ticket_id"],
+        target_user_id=target_user_id,
+        details={"note": note_text, "topic_msg_id": message.message_id},
+    )
     await message.reply("📝 <i>Internal note saved (not sent to user).</i>")
 
 @router.message(F.content_type.in_(COPYABLE_CONTENT_TYPES))
@@ -453,8 +472,11 @@ async def relay_support_to_user(
 
     try:
         # 1. Якщо тікет ще новий або без призначеного агента — спочатку беремо в роботу (new -> open)
-        if (ticket["state"] == "new" or ticket.get("support_assignee_nickname") is None) and agent_id:
+        was_unassigned = ticket.get("support_assignee_nickname") is None
+        if (ticket["state"] == "new" or was_unassigned) and agent_id:
             await db.assign_ticket(ticket_id, agent_id)
+            await update_ticket_card(bot, db, ticket_id)
+            await sync_ticket_alert(bot, db, ticket_id)
 
             seen_messages = await db.mark_ticket_messages_seen(ticket_id)
             for msg in seen_messages:
@@ -469,9 +491,7 @@ async def relay_support_to_user(
                 except TelegramBadRequest:
                     pass
 
-            ticket["state"] = "open"
-
-        # 2. Пересилаємо альбом або одиночне повідомлення юзеру
+            ticket["state"] = "open"        # 2. Пересилаємо альбом або одиночне повідомлення юзеру
         if album:
             sent_msgs = await bot.send_media_group(
                 chat_id=target_user_id,

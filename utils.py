@@ -24,15 +24,18 @@ from aiogram.types import (
     TelegramObject,
 )
 
+ALLOWED_NAME_CHARS = {" ", "-", "'", "’", "ʼ"}
+
+
 def is_valid_name(raw_text: str) -> bool:
     cleaned = raw_text.strip()
     if not (2 <= len(cleaned) <= 50):
         return False
-    if cleaned.startswith("-") or cleaned.endswith("-"):
+    if cleaned[0] in ALLOWED_NAME_CHARS or cleaned[-1] in ALLOWED_NAME_CHARS:
         return False
     if not any(ch.isalpha() for ch in cleaned):
         return False
-    return all(ch.isalpha() or ch in (" ", "-") for ch in cleaned)
+    return all(ch.isalpha() or ch in ALLOWED_NAME_CHARS for ch in cleaned)
 
 
 def normalize_name(raw_text: str) -> str:
