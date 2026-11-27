@@ -1,6 +1,8 @@
 from datetime import datetime, time, timedelta, timezone
 from typing import Any
 
+from config import SUPPORT_WORK_END_TIME, SUPPORT_WORK_START_TIME
+
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 
@@ -79,20 +81,28 @@ def format_agent_name(user) -> str:
 
 
 def is_non_working_hours(now: datetime) -> bool:
+    start = SUPPORT_WORK_START_TIME % 24
+    end = SUPPORT_WORK_END_TIME % 24
+    if start == end:
+        return False  # Режим 24/7
     t = now.time()
-    return t >= time(22, 0) or t < time(10, 0)  # midnight wrap
+    if start < end:
+        return t >= time(end, 0) or t < time(start, 0)
+    return time(end, 0) <= t < time(start, 0)
 
 
 def should_send_autoreply(ticket: dict[str, Any], now: datetime) -> bool:
-    """
-    Повертає True не частіше одного разу за поточний неробочий період (22:00 -> 10:00).
-    last_autoreply_at у MariaDB зберігається в naive UTC.
-    """
     if not is_non_working_hours(now):
         return False
 
-    period_date = now.date() if now.time() >= time(22, 0) else (now - timedelta(days=1)).date()
-    period_start = datetime.combine(period_date, time(22, 0), tzinfo=now.tzinfo)
+    start = SUPPORT_WORK_START_TIME % 24
+    end = SUPPORT_WORK_END_TIME % 24
+    if start < end and now.time() < time(start, 0):
+        period_date = (now - timedelta(days=1)).date()
+    else:
+        period_date = now.date()
+
+    period_start = datetime.combine(period_date, time(end, 0), tzinfo=now.tzinfo)
 
     last_autoreply: datetime | None = ticket.get("last_autoreply_at")
     if last_autoreply is None:

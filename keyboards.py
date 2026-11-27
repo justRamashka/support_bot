@@ -190,26 +190,27 @@ def get_user_reopen_keyboard(lang: str, ticket_id: int):
 
 
 def get_guides_keyboard(lang: str):
+    is_sk = lang == "sk"
     builder = InlineKeyboardBuilder()
     builder.button(
-        text="⚙️ How to register at userpanel.pcklub.sk ⚙️",
-        url="https://j13.sk/language/en/pc-klub-3/registration-on-userpanel/",
+        text="⚙️ Ako sa zaregistrovať na userpanel.pcklub.sk ⚙️" if is_sk else "⚙️ How to register at userpanel.pcklub.sk ⚙️",
+        url="https://j13.sk/pc-klub-sk/faq-pc-sk/registracia-na-userpanel/" if is_sk else "https://j13.sk/language/en/pc-klub-3/registration-on-userpanel/",
     )
     builder.button(
-        text="💻 How to find out the MAC address of a computer 💻",
-        url="https://j13.sk/language/en/pc-klub-3/how-to-find-a-mac-address/",
+        text="💻 Ako zistiť MAC adresu počítača 💻" if is_sk else "💻 How to find out the MAC address of a computer 💻",
+        url="https://j13.sk/pc-klub-sk/faq-pc-sk/ako-najst-mac-adresu/" if is_sk else "https://j13.sk/language/en/pc-klub-3/how-to-find-a-mac-address/",
     )
     builder.button(
-        text="📲 How to find the MAC address of a phone 📲",
-        url="https://j13.sk/language/en/mac-address-phone/",
+        text="📲 Ako zistiť MAC adresu telefónu 📲" if is_sk else "📲 How to find the MAC address of a phone 📲",
+        url="https://j13.sk/ako-najst-mac-adresu-v-telefone/" if is_sk else "https://j13.sk/language/en/mac-address-phone/",
     )
     builder.button(
-        text="📶 How to connect WiFi on the phone 📶",
-        url="https://j13.sk/language/en/pc-klub-3/connecting-wi-fi-to-your-phone/",
+        text="📶 Ako pripojiť WiFi na telefóne 📶" if is_sk else "📶 How to connect WiFi on the phone 📶",
+        url="https://j13.sk/pc-klub-sk/faq-pc-sk/pripojenie-wi-fi-k-telefonu/" if is_sk else "https://j13.sk/language/en/pc-klub-3/connecting-wi-fi-to-your-phone/",
     )
     builder.button(
-        text="📄 How to pay for OZ 📄",
-        url="https://j13.sk/language/en/payment/",
+        text="📄 Ako platiť za OZ 📄" if is_sk else "📄 How to pay for OZ 📄",
+        url="https://j13.sk/platba/" if is_sk else "https://j13.sk/language/en/payment/",
     )
     builder.button(
         text=TEXTS[lang]["btn_back_menu"],
@@ -220,29 +221,30 @@ def get_guides_keyboard(lang: str):
 
 
 def get_links_keyboard(lang: str):
+    is_sk = lang == "sk"
     builder = InlineKeyboardBuilder()
     builder.button(
-        text="📜 Operating rules of network ❗️",
-        url="https://j13.sk/language/en/pc-klub-3/operating-rules-of-the-network/",
+        text="📜 Prevádzkový poriadok siete ❗️" if is_sk else "📜 Operating rules of network ❗️",
+        url="https://j13.sk/pc-klub-sk/poriadok-siete-sk/" if is_sk else "https://j13.sk/language/en/pc-klub-3/operating-rules-of-the-network/",
     )
     builder.button(
-        text="🎥 Sign up for the film 🎬",
+        text="🎥 Prihláste sa na film 🎬" if is_sk else "🎥 Sign up for the film 🎬",
         url="https://rezervacie.j13.sk/frontend/",
     )
     builder.button(
-        text="🎮 Reservation system for relax or gym rooms 💪",
+        text="🎮 Rezervačný systém pre relax/fitnes 💪" if is_sk else "🎮 Reservation system for relax or gym rooms 💪",
         url="https://rezervacie.j13.sk/frontend/",
     )
     builder.button(
-        text="Email Addresses",
+        text="✉️ Emailové adresy" if is_sk else "✉️ Email Addresses",
         callback_data=MenuCallback(action="email_addresses"),
     )
     builder.button(
-        text="🤖 Student Police Chatbot 🤖",
+        text="🤖 Chat-bot polície Jedlíkova 13 🤖" if is_sk else "🤖 Student Police Chatbot 🤖",
         url="https://t.me/SPolicia_J13_Bot",
     )
     builder.button(
-        text="🏠 Student Council Chatbot 🏠",
+        text="🏠 Chat-bot študentskej rady 🏠" if is_sk else "🏠 Student Council Chatbot 🏠",
         url="https://t.me/SR_J13_bot",
     )
     builder.button(
@@ -250,7 +252,7 @@ def get_links_keyboard(lang: str):
         url="https://t.me/Print_J13_PCklub_bot",
     )
     builder.button(
-        text="📰 News J13 📰",
+        text="📰 Oznamy J13 📰" if is_sk else "📰 News J13 📰",
         url="https://t.me/oznamy_j13",
     )
     builder.button(
@@ -259,7 +261,6 @@ def get_links_keyboard(lang: str):
     )
     builder.adjust(1)
     return builder.as_markup()
-
 
 def get_back_to_links_keyboard(lang: str):
     builder = InlineKeyboardBuilder()
