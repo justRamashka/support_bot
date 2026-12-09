@@ -15,7 +15,7 @@ from callbacks import (
 from config import ALERT_GROUP_ID, ALERT_TOPIC_ID, SUPPORT_GROUP_ID
 from database import ACTIVE_TICKET_STATES, Database
 from texts import TEXTS
-
+from utils import format_agent_name  # додайте до імпортів у keyboards.py
 
 def get_language_keyboard(source: str = "start"):
     builder = InlineKeyboardBuilder()
@@ -106,10 +106,23 @@ def get_ticket_card_keyboard(ticket_id: int, is_assigned: bool, state: str):
     return builder.as_markup()
 
 
+
+
+async def resolve_agent_label(bot: Bot, assignee_id: int | None) -> str | None:
+    if not assignee_id:
+        return None
+    try:
+        member = await bot.get_chat_member(SUPPORT_GROUP_ID, assignee_id)
+        return format_agent_name(member.user)
+    except TelegramBadRequest:
+        return f"Agent {assignee_id}"
+
+
 def render_ticket_card_text(
     ticket: dict[str, Any],
     user: dict[str, Any] | None,
     username: str = "—",
+    agent_label: str | None = None,
 ) -> str:
     first_name = (user or {}).get("first_name") or ""
     last_name = (user or {}).get("last_name") or ""
@@ -126,11 +139,11 @@ def render_ticket_card_text(
         status_label = "📦 ARCHIVED"
 
     assignee_id = ticket.get("support_assignee_nickname")
-    assigned_label = (
-        f'<a href="tg://user?id={assignee_id}">Agent {assignee_id}</a>'
-        if assignee_id
-        else "<i>Unassigned</i>"
-    )
+    if assignee_id:
+        display_name = html.escape(agent_label or f"Agent {assignee_id}")
+        assigned_label = f'<a href="tg://user?id={assignee_id}">{display_name}</a>'
+    else:
+        assigned_label = "<i>Unassigned</i>"
 
     reachability_line = (
         "\n• <b>Reachability:</b> ⚠️ <b>Unreachable (blocked bot)</b>"
@@ -162,21 +175,28 @@ async def update_ticket_card(
         return
 
     user = await db.get_user(ticket["user_id"])
-    is_assigned = ticket.get("support_assignee_nickname") is not None
+    assignee_id = ticket.get("support_assignee_nickname")
+    agent_label = await resolve_agent_label(bot, assignee_id)
 
     try:
         await bot.edit_message_text(
             chat_id=SUPPORT_GROUP_ID,
             message_id=ticket["card_message_id"],
-            text=render_ticket_card_text(ticket, user, username=username),
+            text=render_ticket_card_text(
+                ticket,
+                user,
+                username=username,
+                agent_label=agent_label,
+            ),
             reply_markup=get_ticket_card_keyboard(
                 ticket_id=ticket_id,
-                is_assigned=is_assigned,
+                is_assigned=assignee_id is not None,
                 state=ticket["state"],
             ),
         )
     except TelegramBadRequest:
         pass
+
 
 
 def get_user_reopen_keyboard(lang: str, ticket_id: int):

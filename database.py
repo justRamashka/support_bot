@@ -909,3 +909,21 @@ class Database:
                     (cutoff_utc,),
                 )
                 return await cur.fetchall()
+
+
+
+    async def get_message_by_topic_msg(self, topic_msg_id: int) -> dict | None:
+        async with self.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(
+                    """
+                    SELECT *
+                    FROM messages
+                    WHERE topic_msg_id = %s
+                      AND deleted_at IS NULL
+                    ORDER BY message_id DESC
+                    LIMIT 1
+                    """,
+                    (topic_msg_id,),
+                )
+                return await cur.fetchone()

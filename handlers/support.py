@@ -1,6 +1,7 @@
 import html
 from datetime import datetime, timedelta, timezone
-
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.types import MessageReactionUpdated, ReactionTypeEmoji
 from aiogram import Bot, F, Router
 from aiogram.enums import ContentType
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
@@ -608,4 +609,40 @@ async def sync_support_edit_to_user(
             bot, db, ticket_id, topic_id, target_user_id, str(exc)
         )
     except TelegramBadRequest:
+        pass
+
+
+
+
+@router.message_reaction()
+async def sync_admin_reaction_to_user(
+    event: MessageReactionUpdated,
+    bot: Bot,
+    db: Database,
+) -> None:
+    if event.user and event.user.is_bot:
+        return
+
+    msg_record = await db.get_message_by_topic_msg(event.message_id)
+    if not msg_record or not msg_record.get("user_chat_msg_id"):
+        return
+
+    user_id = msg_record["user_id"]
+    user_chat_msg_id = msg_record["user_chat_msg_id"]
+
+    # Відбираємо лише стандартні емодзі (кастомні емодзі боти ставити не можуть)
+    standard_emojis = [
+        r.emoji for r in event.new_reaction if isinstance(r, ReactionTypeEmoji)
+    ]
+    reaction_payload = (
+        [ReactionTypeEmoji(emoji=standard_emojis[-1])] if standard_emojis else []
+    )
+
+    try:
+        await bot.set_message_reaction(
+            chat_id=user_id,
+            message_id=user_chat_msg_id,
+            reaction=reaction_payload,
+        )
+    except (TelegramBadRequest, TelegramForbiddenError):
         pass

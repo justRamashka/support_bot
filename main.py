@@ -127,7 +127,11 @@ async def main() -> None:
         await setup_bot_commands(bot)
         await bot.delete_webhook(drop_pending_updates=True)
         await verify_support_group_setup(bot)
-        await dp.start_polling(bot, db=db)
+        await dp.start_polling(
+            bot,
+            db=db,
+            allowed_updates=dp.resolve_used_update_types(),
+        )
     finally:
         worker_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):

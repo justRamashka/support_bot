@@ -17,6 +17,7 @@ from keyboards import (
     get_user_reopen_keyboard,
     get_write_to_pcklub_keyboard,
     render_ticket_card_text,
+    resolve_agent_label,
     sync_ticket_alert,
     update_ticket_card,
 )
@@ -48,8 +49,6 @@ def is_topic_missing_error(exc: Exception) -> bool:
 
 
 async def recover_deleted_topic(
-    bot: Bot,
-    db: Database,
     ticket: dict,
     user: dict,
     username: str,
@@ -81,10 +80,16 @@ async def recover_deleted_topic(
         new_topic_id = forum_topic.message_thread_id
 
         ticket_preview = {**ticket, "topic_id": new_topic_id}
+        agent_label = await resolve_agent_label(bot, ticket.get("support_assignee_nickname"))
         card_msg = await bot.send_message(
             chat_id=SUPPORT_GROUP_ID,
             message_thread_id=new_topic_id,
-            text=render_ticket_card_text(ticket_preview, user, username=username),
+            text=render_ticket_card_text(
+                ticket_preview,
+                user,
+                username=username,
+                agent_label=agent_label,
+            ),
             reply_markup=get_ticket_card_keyboard(
                 ticket_id=ticket_id,
                 is_assigned=ticket.get("support_assignee_nickname") is not None,

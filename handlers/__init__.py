@@ -32,11 +32,11 @@ class SupportStaffFilter(BaseFilter):
         self._cache: dict[int, tuple[bool, float]] = {}
 
     async def __call__(self, event: TelegramObject, bot: Bot) -> bool:
-        sender_chat = getattr(event, "sender_chat", None)
+        sender_chat = getattr(event, "sender_chat", None) or getattr(event, "actor_chat", None)
         if sender_chat and sender_chat.id == SUPPORT_GROUP_ID:
             return True
 
-        user = getattr(event, "from_user", None)
+        user = getattr(event, "from_user", None) or getattr(event, "user", None)
         if not user or user.is_bot:
             return False
 
@@ -67,6 +67,7 @@ def setup_routers() -> Router:
     support_router = Router(name="support")
     support_router.message.filter(F.chat.id == SUPPORT_GROUP_ID, staff_filter)
     support_router.edited_message.filter(F.chat.id == SUPPORT_GROUP_ID, staff_filter)
+    support_router.message_reaction.filter(F.chat.id == SUPPORT_GROUP_ID, staff_filter)    
     support_router.callback_query.filter(F.message.chat.id == SUPPORT_GROUP_ID, staff_filter)
     support_router.include_router(support.router)
 
