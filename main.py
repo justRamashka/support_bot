@@ -34,7 +34,7 @@ async def setup_bot_commands(bot: Bot) -> None:
         BotCommand(command="start", description="Choose language / Start registration"),
         BotCommand(command="help", description="Info about the bot"),
         BotCommand(command="new_ticket", description="Write to PCKlub"),
-        BotCommand(command="del", description="Delete your replied message"),
+        BotCommand(command="close", description="Cancel / close your active ticket"),
         BotCommand(command="profile", description="Open profile settings"),
         BotCommand(command="menu", description="Open the main menu"),
         BotCommand(command="cancel", description="Cancel the current action"),
@@ -46,6 +46,7 @@ async def setup_bot_commands(bot: Bot) -> None:
 
     # 2. Меню для сапорту (лише всередині супергрупи SUPPORT_GROUP_ID)
     support_commands = [
+        BotCommand(command="history", description="Ticket history: /history <user_id>"),
         BotCommand(command="ban", description="Ban user: /ban <1h|7d|perm> <reason>"),
         BotCommand(command="unban", description="Unban user in current ticket"),
         BotCommand(command="del", description="Delete replied message for both sides"),
@@ -109,7 +110,7 @@ async def main() -> None:
     db = Database()
     await db.connect()
 
-    session = AiohttpSession()
+    session = AiohttpSession(timeout=120)
     session._connector_init["family"] = socket.AF_INET
 
     bot = Bot(
@@ -118,7 +119,7 @@ async def main() -> None:
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     dp = Dispatcher()
-    dp.message.middleware(AlbumMiddleware(latency=0.5))
+    dp.message.middleware(AlbumMiddleware(latency=1.2))
     dp.include_router(setup_routers())
 
     worker_task = asyncio.create_task(ticket_lifecycle_worker(bot, db))

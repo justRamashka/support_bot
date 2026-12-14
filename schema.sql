@@ -100,3 +100,20 @@ CREATE TABLE IF NOT EXISTS logs (
     INDEX idx_logs_target_user_created (target_user_id, created_at),
     INDEX idx_logs_action_created (action, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 6. Тимчасові гілки перегляду архівних тікетів (/history)
+CREATE TABLE IF NOT EXISTS ticket_history_previews (
+    preview_id INT AUTO_INCREMENT PRIMARY KEY,
+    ticket_id INT NOT NULL,
+    topic_id BIGINT NOT NULL,
+    created_by BIGINT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at DATETIME NOT NULL,
+
+    INDEX idx_history_previews_expires (expires_at),
+    INDEX idx_history_previews_ticket (ticket_id),
+
+    CONSTRAINT fk_history_previews_ticket
+        FOREIGN KEY (ticket_id) REFERENCES tickets(ticket_id)
+        ON UPDATE RESTRICT ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

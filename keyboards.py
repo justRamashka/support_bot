@@ -6,6 +6,8 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from callbacks import (
+    HistoryCallback,
+    HistoryPreviewCallback,
     LangCallback,
     MenuCallback,
     ProfileCallback,
@@ -72,6 +74,28 @@ def get_user_resolve_keyboard(lang: str, ticket_id: int):
     return builder.as_markup()
 
 
+def get_user_cancel_ticket_keyboard(lang: str, ticket_id: int):
+    """Кнопка скасування активного тікета для користувача."""
+    builder = InlineKeyboardBuilder()
+    fallback = "❌ Cancel ticket" if lang == "en" else "❌ Zrušiť tiket"
+    builder.button(
+        text=TEXTS[lang].get("btn_cancel_ticket", fallback),
+        callback_data=UserTicketCallback(ticket_id=ticket_id, action="cancel_ticket"),
+    )
+    return builder.as_markup()
+
+
+def get_user_cancel_draft_keyboard(lang: str):
+    """Кнопка скасування створення тікета до відправки першого повідомлення."""
+    builder = InlineKeyboardBuilder()
+    fallback = "❌ Cancel" if lang == "en" else "❌ Zrušiť"
+    builder.button(
+        text=TEXTS[lang].get("btn_cancel_draft", fallback),
+        callback_data=UserTicketCallback(ticket_id=0, action="cancel_draft"),
+    )
+    return builder.as_markup()
+
+
 def get_ticket_card_keyboard(ticket_id: int, is_assigned: bool, state: str):
     # Архівований тікет більше не можна відкривати чи перепризначати
     if state == "archived":
@@ -82,7 +106,7 @@ def get_ticket_card_keyboard(ticket_id: int, is_assigned: bool, state: str):
 
     if is_assigned:
         builder.button(
-            text="🤝 Give ticket",
+            text="🤝 Unassign ticket",
             callback_data=TicketCardCallback(ticket_id=ticket_id, action="give"),
         )
     else:
@@ -378,3 +402,158 @@ async def sync_ticket_alert(bot: Bot, db: Database, ticket_id: int) -> None:
         await db.set_alert_message(ticket_id, sent.message_id)
     except TelegramBadRequest:
         pass
+
+
+
+CONTENT_TYPE_SHORT_LABELS = {
+    "photo": "[Photo]",
+    "document": "[Document]",
+    "voice": "[Voice]",
+    "video": "[Video]",
+    "video_note": "[Video note]",
+    "audio": "[Audio]",
+    "sticker": "[Sticker]",
+    "animation": "[GIF]",
+    "location": "[Location]",
+    "venue": "[Venue]",
+    "contact": "[Contact]",
+}
+
+
+def format_ticket_short_desc(ticket: dict[str, Any], max_len: int = 30) -> str:
+    raw_text = ticket.get("first_msg_text")
+    if raw_text and raw_text.strip():
+        clean = " ".join(raw_text.split())
+        if len(clean) > max_len:
+            return clean[: max_len - 1] + "…"
+        return clean
+
+    msg_type = ticket.get("first_msg_type")
+    if msg_type:
+        return CONTENT_TYPE_SHORT_LABELS.get(msg_type, f"[{msg_type}]")
+    return "[No messages]"
+
+
+def render_history_card_text(
+    user: dict[str, Any],
+    total_count: int,
+    page: int,
+    page_size: int = 4,
+) -> str:
+    first_name = user.get("first_name") or ""
+    last_name = user.get("last_name") or ""
+    full_name = f"{first_name} {last_name}".strip() or "Unknown"
+    total_pages = max(1, (total_count + page_size - 1) // page_size)
+
+    return (
+        f"🗂 <b>Ticket History</b>\n"
+        f"• <b>User:</b> {html.escape(full_name)} (<code>{user['tg_id']}</code>)\n"
+        f"• <b>Total tickets:</b> {total_count} (page {page + 1}/{total_pages})\n\n"
+        f"<b>Choose ticket:</b>"
+    )
+
+
+def get_history_keyboard(
+    user_id: int,
+    tickets: list[dict[str, Any]],
+    page: int,
+    total_count: int,
+    page_size: int = 4,
+):
+    builder = InlineKeyboardBuilder()
+    total_pages = max(1, (total_count + page_size - 1) // page_size)
+
+    # 1..4 кнопки вибору тікета
+    for t in tickets:
+        desc = format_ticket_short_desc(t, max_len=30)
+        builder.button(
+            text=f"#{t['ticket_id']} • {desc}",
+            callback_data=HistoryCallback(
+                action="open",
+                target_user_id=user_id,
+                page=page,
+                ticket_id=t["ticket_id"],
+            ),
+        )
+
+    # 5 та 6 кнопки: стрілочки назад (до новіших) та вперед (до давніших) по 4 штуки
+    prev_page = page - 1
+    next_page = page + 1
+    builder.button(
+        text="⬅️",
+        callback_data=HistoryCallback(
+            action="page" if prev_page >= 0 else "noop",
+            target_user_id=user_id,
+            page=max(0, prev_page),
+            ticket_id=0,
+        ),
+    )
+    builder.button(
+        text="➡️",
+        callback_data=HistoryCallback(
+            action="page" if next_page < total_pages else "noop",
+            target_user_id=user_id,
+            page=next_page if next_page < total_pages else page,
+            ticket_id=0,
+        ),
+    )
+
+    # 7 кнопка: закрити картку історії
+    builder.button(
+        text="❌ Close",
+        callback_data=HistoryCallback(
+            action="close",
+            target_user_id=user_id,
+            page=page,
+            ticket_id=0,
+        ),
+    )
+
+    rows = [1] * len(tickets) + [2, 1]
+    builder.adjust(*rows)
+    return builder.as_markup()
+
+
+def get_history_ticket_link_keyboard(
+    user_id: int,
+    ticket_id: int,
+    topic_id: int,
+    page: int,
+):
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text=f"➡️ Open Ticket #{ticket_id}",
+        url=build_topic_url(topic_id),
+    )
+    builder.button(
+        text="⬅️ Back to list",
+        callback_data=HistoryCallback(
+            action="page",
+            target_user_id=user_id,
+            page=page,
+            ticket_id=0,
+        ),
+    )
+    builder.button(
+        text="❌ Close",
+        callback_data=HistoryCallback(
+            action="close",
+            target_user_id=user_id,
+            page=page,
+            ticket_id=0,
+        ),
+    )
+    builder.adjust(1, 2)
+    return builder.as_markup()
+
+
+def get_history_preview_topic_keyboard(ticket_id: int):
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="🗑 Delete preview topic",
+        callback_data=HistoryPreviewCallback(
+            action="delete",
+            ticket_id=ticket_id,
+        ),
+    )
+    return builder.as_markup()

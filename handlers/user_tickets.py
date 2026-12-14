@@ -1,10 +1,10 @@
 import html
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
@@ -14,6 +14,8 @@ from database import ACTIVE_TICKET_STATES, CLOSED_TICKET_STATES, Database
 from keyboards import (
     get_language_keyboard,
     get_ticket_card_keyboard,
+    get_user_cancel_draft_keyboard,
+    get_user_cancel_ticket_keyboard,
     get_user_reopen_keyboard,
     get_write_to_pcklub_keyboard,
     render_ticket_card_text,
@@ -27,6 +29,7 @@ from utils import (
     build_input_media,
     extract_message_payload,
     format_ban_until,
+    retry_tg_call,
     send_unregistered_warning,
     set_safe_reaction,
     should_send_autoreply,
@@ -49,16 +52,14 @@ def is_topic_missing_error(exc: Exception) -> bool:
 
 
 async def recover_deleted_topic(
+    bot: Bot,
+    db: Database,
     ticket: dict,
     user: dict,
     username: str,
     old_topic_id: int,
     error_text: str,
 ) -> int | None:
-    """
-    Логує topic_missing, перестворює топік у супергрупі та повертає новий topic_id.
-    Якщо створити топік не вдається — закриває тікет і повертає None.
-    """
     ticket_id = ticket["ticket_id"]
     user_id = user["tg_id"]
 
@@ -136,6 +137,60 @@ async def recover_deleted_topic(
         return None
 
 
+async def close_ticket_by_user(
+    bot: Bot,
+    db: Database,
+    ticket: dict,
+    user_id: int,
+    lang: str,
+    reply_target: Message,
+    cancelled: bool = False,
+) -> None:
+    ticket_id = ticket["ticket_id"]
+    topic_id = ticket.get("topic_id")
+
+    await db.change_ticket_state(
+        ticket_id,
+        "resolved",
+        actor_type="user",
+        actor_tg_id=user_id,
+    )
+    await update_ticket_card(bot, db, ticket_id)
+    await sync_ticket_alert(bot, db, ticket_id)
+
+    if topic_id:
+        topic_notice = (
+            "🚫 <i>User cancelled the ticket.</i>"
+            if cancelled
+            else "✅ <i>User confirmed that the issue is resolved. Ticket closed.</i>"
+        )
+        try:
+            await bot.send_message(
+                chat_id=SUPPORT_GROUP_ID,
+                message_thread_id=topic_id,
+                text=topic_notice,
+            )
+            await bot.close_forum_topic(
+                chat_id=SUPPORT_GROUP_ID,
+                message_thread_id=topic_id,
+            )
+        except TelegramBadRequest:
+            pass
+
+    notify_key = "ticket_cancelled_notify" if cancelled else "ticket_resolved_notify"
+    fallback_text = (
+        f"🚫 Ticket #{ticket_id} has been cancelled."
+        if lang == "en"
+        else f"🚫 Tiket #{ticket_id} bol zrušený."
+    )
+    text = TEXTS[lang].get(notify_key, fallback_text).format(ticket_id=ticket_id)
+
+    await reply_target.answer(
+        text=text,
+        reply_markup=get_user_reopen_keyboard(lang, ticket_id),
+    )
+
+
 async def maybe_send_offline_autoreply(
     message: Message,
     db: Database,
@@ -171,12 +226,19 @@ async def start_new_ticket_flow(
         )
         return
 
-    if await db.get_active_ticket(user_id):
-        await msg.answer(text=TEXTS[lang]["ticket_already_open"])
+    active = await db.get_active_ticket(user_id)
+    if active:
+        await msg.answer(
+            text=TEXTS[lang]["ticket_already_open"],
+            reply_markup=get_user_cancel_ticket_keyboard(lang, active["ticket_id"]),
+        )
         return
 
     await state.set_state(TicketStates.composing_ticket)
-    await msg.answer(text=TEXTS[lang]["ticket_prompt"])
+    await msg.answer(
+        text=TEXTS[lang]["ticket_prompt"],
+        reply_markup=get_user_cancel_draft_keyboard(lang),
+    )
 
 
 @router.message(Command("new_ticket"))
@@ -209,7 +271,61 @@ async def on_new_ticket_callback(
     await callback.answer()
 
 
-@router.callback_query(UserTicketCallback.filter(F.action == "confirm_resolved"))
+@router.callback_query(UserTicketCallback.filter(F.action == "cancel_draft"))
+async def on_user_cancel_draft(
+    callback: CallbackQuery,
+    state: FSMContext,
+    db: Database,
+) -> None:
+    user_id = callback.from_user.id
+    user = await db.get_user(user_id)
+    lang = user["lang"] if user else "en"
+
+    await state.clear()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except TelegramBadRequest:
+        pass
+
+    fallback = "❌ Ticket creation cancelled." if lang == "en" else "❌ Vytvorenie tiketu bolo zrušené."
+    await callback.message.answer(TEXTS[lang].get("ticket_draft_cancelled", fallback))
+    await callback.answer()
+
+
+@router.message(Command("close"))
+@router.message(StateFilter(None), Command("cancel"))
+async def cmd_user_cancel_active_ticket(
+    message: Message,
+    state: FSMContext,
+    bot: Bot,
+    db: Database,
+) -> None:
+    user_id = message.from_user.id
+    if not await db.is_registered(user_id):
+        await send_unregistered_warning(message, state)
+        return
+
+    user = await db.get_user(user_id)
+    lang = user["lang"] if user else "en"
+
+    active_ticket = await db.get_active_ticket(user_id)
+    if not active_ticket:
+        fallback = "ℹ️ You don't have an active ticket." if lang == "en" else "ℹ️ Nemáte žiadny aktívny tiket."
+        await message.answer(TEXTS[lang].get("no_active_ticket_to_cancel", fallback))
+        return
+
+    await close_ticket_by_user(
+        bot=bot,
+        db=db,
+        ticket=active_ticket,
+        user_id=user_id,
+        lang=lang,
+        reply_target=message,
+        cancelled=True,
+    )
+
+
+@router.callback_query(UserTicketCallback.filter(F.action.in_({"confirm_resolved", "cancel_ticket"})))
 async def on_user_confirm_resolved(
     callback: CallbackQuery,
     callback_data: UserTicketCallback,
@@ -233,40 +349,19 @@ async def on_user_confirm_resolved(
         await callback.answer(TEXTS[lang]["ticket_already_closed"], show_alert=True)
         return
 
-    ticket_id = ticket["ticket_id"]
-    topic_id = ticket["topic_id"]
-
-    await db.change_ticket_state(
-        ticket_id,
-        "resolved",
-        actor_type="user",
-        actor_tg_id=user_id,
-    )
-    await update_ticket_card(bot, db, ticket_id)
-    await sync_ticket_alert(bot, db, ticket_id)
-
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
     except TelegramBadRequest:
         pass
 
-    if topic_id:
-        try:
-            await bot.send_message(
-                chat_id=SUPPORT_GROUP_ID,
-                message_thread_id=topic_id,
-                text="✅ <i>User confirmed that the issue is resolved. Ticket closed.</i>",
-            )
-            await bot.close_forum_topic(
-                chat_id=SUPPORT_GROUP_ID,
-                message_thread_id=topic_id,
-            )
-        except TelegramBadRequest:
-            pass
-
-    await callback.message.answer(
-        text=TEXTS[lang]["ticket_resolved_notify"].format(ticket_id=ticket_id),
-        reply_markup=get_user_reopen_keyboard(lang, ticket_id),
+    await close_ticket_by_user(
+        bot=bot,
+        db=db,
+        ticket=ticket,
+        user_id=user_id,
+        lang=lang,
+        reply_target=callback.message,
+        cancelled=(callback_data.action == "cancel_ticket"),
     )
     await callback.answer()
 
@@ -278,7 +373,6 @@ async def on_user_reopen_ticket(
     bot: Bot,
     db: Database,
 ) -> None:
-    """Користувач натискає Reopen під 'Ticket #123 resolved'."""
     user_id = callback.from_user.id
     user = await db.get_user(user_id)
     lang = user["lang"] if user else "en"
@@ -311,8 +405,35 @@ async def on_user_reopen_ticket(
     if ticket["state"] == "archived" or (now_utc - last_mod) > timedelta(days=TICKET_REOPEN_DAYS):
         if ticket["state"] == "resolved":
             await db.change_ticket_state(ticket_id, "archived", actor_type="system")
-            await update_ticket_card(bot, db, ticket_id)
-            await sync_ticket_alert(bot, db, ticket_id)
+            if topic_id:
+                try:
+                    await bot.delete_forum_topic(
+                        chat_id=SUPPORT_GROUP_ID,
+                        message_thread_id=topic_id,
+                    )
+                except TelegramBadRequest:
+                    pass
+                await db.clear_ticket_topic(ticket_id)
+                await db.add_log(
+                    actor_type="system",
+                    action="topic_deleted",
+                    ticket_id=ticket_id,
+                    target_user_id=user_id,
+                    details={"topic_id": topic_id, "reason": "reopen_expired_after_24h"},
+                )
+
+            alert_msg_id = ticket.get("alert_message_id")
+            if alert_msg_id:
+                from config import ALERT_GROUP_ID
+                if ALERT_GROUP_ID:
+                    try:
+                        await bot.delete_message(
+                            chat_id=ALERT_GROUP_ID,
+                            message_id=alert_msg_id,
+                        )
+                    except TelegramBadRequest:
+                        pass
+
         try:
             await callback.message.edit_reply_markup(reply_markup=None)
         except TelegramBadRequest:
@@ -360,9 +481,11 @@ async def on_user_reopen_ticket(
             pass
 
     await callback.message.answer(
-        text=TEXTS[lang]["ticket_reopened_notify"].format(ticket_id=ticket_id)
+        text=TEXTS[lang]["ticket_reopened_notify"].format(ticket_id=ticket_id),
+        reply_markup=get_user_cancel_ticket_keyboard(lang, ticket_id),
     )
     await callback.answer()
+
 
 @router.message(TicketStates.composing_ticket, ~F.text.startswith("/"))
 async def create_ticket_and_send_first_message(
@@ -396,9 +519,11 @@ async def create_ticket_and_send_first_message(
     topic_id: int | None = None
     try:
         topic_title = f"#{ticket_id} {user['first_name']} {user['last_name']} ({user_id})"
-        forum_topic = await bot.create_forum_topic(
-            chat_id=SUPPORT_GROUP_ID,
-            name=topic_title[:128],
+        forum_topic = await retry_tg_call(
+            lambda: bot.create_forum_topic(
+                chat_id=SUPPORT_GROUP_ID,
+                name=topic_title[:128],
+            )
         )
         topic_id = forum_topic.message_thread_id
         username = f"@{message.from_user.username}" if message.from_user.username else "—"
@@ -411,15 +536,17 @@ async def create_ticket_and_send_first_message(
             "support_assignee_nickname": None,
         }
 
-        card_msg = await bot.send_message(
-            chat_id=SUPPORT_GROUP_ID,
-            message_thread_id=topic_id,
-            text=render_ticket_card_text(ticket_preview, user, username=username),
-            reply_markup=get_ticket_card_keyboard(
-                ticket_id=ticket_id,
-                is_assigned=False,
-                state="new",
-            ),
+        card_msg = await retry_tg_call(
+            lambda: bot.send_message(
+                chat_id=SUPPORT_GROUP_ID,
+                message_thread_id=topic_id,
+                text=render_ticket_card_text(ticket_preview, user, username=username),
+                reply_markup=get_ticket_card_keyboard(
+                    ticket_id=ticket_id,
+                    is_assigned=False,
+                    state="new",
+                ),
+            )
         )
         await db.set_topic(ticket_id, topic_id, card_msg.message_id)
     except TelegramAPIError as exc:
@@ -480,18 +607,22 @@ async def create_ticket_and_send_first_message(
 
     try:
         if album:
-            sent_msgs = await bot.send_media_group(
-                chat_id=SUPPORT_GROUP_ID,
-                message_thread_id=topic_id,
-                media=build_input_media(album),
+            sent_msgs = await retry_tg_call(
+                lambda: bot.send_media_group(
+                    chat_id=SUPPORT_GROUP_ID,
+                    message_thread_id=topic_id,
+                    media=build_input_media(album),
+                )
             )
             sent_topic_msg_id = sent_msgs[0].message_id
         else:
-            copied = await bot.copy_message(
-                chat_id=SUPPORT_GROUP_ID,
-                from_chat_id=user_id,
-                message_id=message.message_id,
-                message_thread_id=topic_id,
+            copied = await retry_tg_call(
+                lambda: bot.copy_message(
+                    chat_id=SUPPORT_GROUP_ID,
+                    from_chat_id=user_id,
+                    message_id=message.message_id,
+                    message_thread_id=topic_id,
+                )
             )
             sent_topic_msg_id = copied.message_id
 
@@ -501,7 +632,7 @@ async def create_ticket_and_send_first_message(
             topic_msg_id=sent_topic_msg_id,
         )
         await set_safe_reaction(bot, user_id, items[0].message_id, "👍")
-    except TelegramBadRequest as exc:
+    except TelegramAPIError as exc:
         await db.add_log(
             actor_type="system",
             action="message_delivery_failed",
@@ -512,128 +643,11 @@ async def create_ticket_and_send_first_message(
             level="error",
         )
 
-    await message.answer(text=TEXTS[lang]["ticket_created"].format(ticket_id=ticket_id))
-    await maybe_send_offline_autoreply(message, db, ticket_id, lang)
-
-
-@router.message(Command("del"))
-async def cmd_user_del(
-    message: Message,
-    state: FSMContext,
-    bot: Bot,
-    db: Database,
-) -> None:
-    user_id = message.from_user.id
-    if not await db.is_registered(user_id):
-        await send_unregistered_warning(message, state)
-        return
-
-    user = await db.get_user(user_id)
-    lang = user["lang"] if user else "en"
-
-    if not message.reply_to_message:
-        await message.reply(TEXTS[lang]["del_reply_required"])
-        return
-
-    user_msg_id = message.reply_to_message.message_id
-    msg_record = await db.get_message_by_tg(user_id, user_msg_id)
-
-    if (
-        not msg_record
-        or msg_record.get("direction") != "to_support"
-        or msg_record.get("deleted_at") is not None
-        or not msg_record.get("topic_msg_id")
-    ):
-        await message.reply(TEXTS[lang]["del_not_own_or_missing"])
-        return
-
-    ticket = await db.get_ticket(msg_record["ticket_id"])
-    if not ticket or ticket["state"] in CLOSED_TICKET_STATES:
-        await message.reply(TEXTS[lang]["del_ticket_closed"])
-        return
-
-    try:
-        await bot.delete_message(
-            chat_id=SUPPORT_GROUP_ID,
-            message_id=msg_record["topic_msg_id"],
-        )
-    except TelegramBadRequest:
-        await message.reply(TEXTS[lang]["del_failed"])
-        return
-
-    await db.delete_message(
-        msg_record["message_id"],
-        actor_type="user",
-        actor_tg_id=user_id,
+    await message.answer(
+        text=TEXTS[lang]["ticket_created"].format(ticket_id=ticket_id),
+        reply_markup=get_user_cancel_ticket_keyboard(lang, ticket_id),
     )
-
-    try:
-        await bot.delete_message(chat_id=user_id, message_id=user_msg_id)
-    except TelegramBadRequest:
-        pass
-
-    try:
-        await message.delete()
-    except TelegramBadRequest:
-        pass
-
-
-@router.edited_message()
-async def sync_user_edit_to_support(
-    edited_message: Message,
-    bot: Bot,
-    db: Database,
-) -> None:
-    if not edited_message.from_user or edited_message.from_user.is_bot:
-        return
-    if edited_message.text and edited_message.text.startswith("/"):
-        return
-
-    user_id = edited_message.from_user.id
-    msg_record = await db.get_message_by_tg(user_id, edited_message.message_id)
-
-    if (
-        not msg_record
-        or msg_record.get("direction") != "to_support"
-        or msg_record.get("deleted_at") is not None
-        or not msg_record.get("topic_msg_id")
-    ):
-        return
-
-    ticket = await db.get_ticket(msg_record["ticket_id"])
-    if not ticket or ticket["state"] in CLOSED_TICKET_STATES:
-        return
-
-    topic_msg_id = msg_record["topic_msg_id"]
-    new_text = edited_message.text if edited_message.text is not None else edited_message.caption
-
-    try:
-        if edited_message.text is not None:
-            await bot.edit_message_text(
-                chat_id=SUPPORT_GROUP_ID,
-                message_id=topic_msg_id,
-                text=edited_message.text,
-                entities=edited_message.entities,
-                parse_mode=None,
-            )
-        elif edited_message.caption is not None:
-            await bot.edit_message_caption(
-                chat_id=SUPPORT_GROUP_ID,
-                message_id=topic_msg_id,
-                caption=edited_message.caption,
-                caption_entities=edited_message.caption_entities,
-                parse_mode=None,
-            )
-
-        await db.update_message(
-            msg_record["message_id"],
-            text=new_text,
-            actor_type="user",
-            actor_tg_id=user_id,
-        )
-    except TelegramBadRequest:
-        pass
-
+    await maybe_send_offline_autoreply(message, db, ticket_id, lang)
 
 
 @router.message()
@@ -704,20 +718,29 @@ async def handle_user_messages(
             if attachment:
                 await db.add_attachment(message_id=db_msg_id, **attachment)
 
+        assignee_id = active_ticket.get("support_assignee_nickname")
+        is_assigned = assignee_id is not None
+
         try:
             if album:
-                sent_msgs = await bot.send_media_group(
-                    chat_id=SUPPORT_GROUP_ID,
-                    message_thread_id=topic_id,
-                    media=build_input_media(album),
+                sent_msgs = await retry_tg_call(
+                    lambda: bot.send_media_group(
+                        chat_id=SUPPORT_GROUP_ID,
+                        message_thread_id=topic_id,
+                        media=build_input_media(album),
+                        disable_notification=is_assigned,
+                    )
                 )
                 sent_topic_msg_id = sent_msgs[0].message_id
             else:
-                copied = await bot.copy_message(
-                    chat_id=SUPPORT_GROUP_ID,
-                    from_chat_id=user_id,
-                    message_id=message.message_id,
-                    message_thread_id=topic_id,
+                copied = await retry_tg_call(
+                    lambda: bot.copy_message(
+                        chat_id=SUPPORT_GROUP_ID,
+                        from_chat_id=user_id,
+                        message_id=message.message_id,
+                        message_thread_id=topic_id,
+                        disable_notification=is_assigned,
+                    )
                 )
                 sent_topic_msg_id = copied.message_id
 
@@ -727,7 +750,18 @@ async def handle_user_messages(
                 topic_msg_id=sent_topic_msg_id,
             )
             await set_safe_reaction(bot, user_id, items[0].message_id, "👍")
-        except TelegramBadRequest as exc:
+
+            if assignee_id:
+                try:
+                    await bot.send_message(
+                        chat_id=SUPPORT_GROUP_ID,
+                        message_thread_id=topic_id,
+                        text=f'🔔 <a href="tg://user?id={assignee_id}">New reply from user</a>',
+                    )
+                except TelegramBadRequest:
+                    pass
+
+        except TelegramAPIError as exc:
             if is_topic_missing_error(exc):
                 username = f"@{message.from_user.username}" if message.from_user.username else "—"
                 new_topic_id = await recover_deleted_topic(
@@ -741,18 +775,24 @@ async def handle_user_messages(
                 )
                 if new_topic_id:
                     if album:
-                        sent_msgs = await bot.send_media_group(
-                            chat_id=SUPPORT_GROUP_ID,
-                            message_thread_id=new_topic_id,
-                            media=build_input_media(album),
+                        sent_msgs = await retry_tg_call(
+                            lambda: bot.send_media_group(
+                                chat_id=SUPPORT_GROUP_ID,
+                                message_thread_id=new_topic_id,
+                                media=build_input_media(album),
+                                disable_notification=is_assigned,
+                            )
                         )
                         sent_topic_msg_id = sent_msgs[0].message_id
                     else:
-                        copied = await bot.copy_message(
-                            chat_id=SUPPORT_GROUP_ID,
-                            from_chat_id=user_id,
-                            message_id=message.message_id,
-                            message_thread_id=new_topic_id,
+                        copied = await retry_tg_call(
+                            lambda: bot.copy_message(
+                                chat_id=SUPPORT_GROUP_ID,
+                                from_chat_id=user_id,
+                                message_id=message.message_id,
+                                message_thread_id=new_topic_id,
+                                disable_notification=is_assigned,
+                            )
                         )
                         sent_topic_msg_id = copied.message_id
 
@@ -762,6 +802,16 @@ async def handle_user_messages(
                         topic_msg_id=sent_topic_msg_id,
                     )
                     await set_safe_reaction(bot, user_id, items[0].message_id, "👍")
+
+                    if assignee_id:
+                        try:
+                            await bot.send_message(
+                                chat_id=SUPPORT_GROUP_ID,
+                                message_thread_id=new_topic_id,
+                                text=f'🔔 <a href="tg://user?id={assignee_id}">New reply from user</a>',
+                            )
+                        except TelegramBadRequest:
+                            pass
                 else:
                     await message.answer(
                         text=TEXTS[lang]["ticket_resolved_notify"].format(ticket_id=ticket_id)

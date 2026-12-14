@@ -45,6 +45,24 @@ class Database:
             maxsize=10,
             cursorclass=aiomysql.DictCursor,
         )
+        async with self.transaction() as cur:
+            await cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ticket_history_previews (
+                    preview_id INT AUTO_INCREMENT PRIMARY KEY,
+                    ticket_id INT NOT NULL,
+                    topic_id BIGINT NOT NULL,
+                    created_by BIGINT NULL,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    expires_at DATETIME NOT NULL,
+                    INDEX idx_history_previews_expires (expires_at),
+                    INDEX idx_history_previews_ticket (ticket_id),
+                    CONSTRAINT fk_history_previews_ticket
+                        FOREIGN KEY (ticket_id) REFERENCES tickets(ticket_id)
+                        ON UPDATE RESTRICT ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+                """
+            )
 
     async def close(self) -> None:
         if self.pool is not None:
@@ -927,3 +945,190 @@ class Database:
                     (topic_msg_id,),
                 )
                 return await cur.fetchone()
+
+
+    async def get_agent_active_tickets(self, agent_tg_id: int) -> list[dict[str, Any]]:
+        query = """
+            SELECT * FROM tickets
+            WHERE support_assignee_nickname = %s
+              AND state IN ('new', 'open', 'waiting_for_user')
+            ORDER BY last_state_modification DESC
+        """
+        async with self.pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(query, (agent_tg_id,))
+                return await cur.fetchall()
+
+    async def clear_ticket_topic(self, ticket_id: int) -> None:
+        async with self.transaction() as cur:
+            await cur.execute(
+                """
+                UPDATE tickets
+                SET topic_id = NULL, card_message_id = NULL
+                WHERE ticket_id = %s
+                """,
+                (ticket_id,),
+            )
+
+    async def get_user_tickets_page(
+        self,
+        user_id: int,
+        limit: int = 4,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        async with self.cursor() as cur:
+            await cur.execute(
+                "SELECT COUNT(*) AS cnt FROM tickets WHERE user_id = %s",
+                (user_id,),
+            )
+            count_row = await cur.fetchone()
+            total = int(count_row["cnt"]) if count_row else 0
+
+            await cur.execute(
+                """
+                SELECT
+                    t.*,
+                    (
+                        SELECT m.text
+                        FROM messages m
+                        WHERE m.ticket_id = t.ticket_id
+                          AND m.direction = 'to_support'
+                          AND m.deleted_at IS NULL
+                        ORDER BY m.message_id ASC
+                        LIMIT 1
+                    ) AS first_msg_text,
+                    (
+                        SELECT m.content_type
+                        FROM messages m
+                        WHERE m.ticket_id = t.ticket_id
+                          AND m.direction = 'to_support'
+                          AND m.deleted_at IS NULL
+                        ORDER BY m.message_id ASC
+                        LIMIT 1
+                    ) AS first_msg_type
+                FROM tickets t
+                WHERE t.user_id = %s
+                ORDER BY t.ticket_id DESC
+                LIMIT %s OFFSET %s
+                """,
+                (user_id, limit, offset),
+            )
+            rows = await cur.fetchall()
+            return rows, total
+
+    async def list_ticket_messages_with_attachments(
+        self,
+        ticket_id: int,
+    ) -> list[dict[str, Any]]:
+        messages = await self.list_ticket_messages(ticket_id)
+        if not messages:
+            return []
+
+        msg_ids = [m["message_id"] for m in messages]
+        placeholders = ", ".join(["%s"] * len(msg_ids))
+        async with self.cursor() as cur:
+            await cur.execute(
+                f"""
+                SELECT * FROM attachments
+                WHERE message_id IN ({placeholders})
+                ORDER BY attachment_id ASC
+                """,
+                msg_ids,
+            )
+            att_rows = await cur.fetchall()
+
+        by_msg: dict[int, list[dict[str, Any]]] = {}
+        for att in att_rows:
+            by_msg.setdefault(att["message_id"], []).append(att)
+
+        for m in messages:
+            m["attachments"] = by_msg.get(m["message_id"], [])
+        return messages
+
+    async def get_active_history_preview(self, ticket_id: int) -> dict[str, Any] | None:
+        now = _utc_now()
+        async with self.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT * FROM ticket_history_previews
+                WHERE ticket_id = %s AND expires_at > %s
+                ORDER BY preview_id DESC
+                LIMIT 1
+                """,
+                (ticket_id, now),
+            )
+            return await cur.fetchone()
+
+    async def get_history_preview_by_topic(self, topic_id: int) -> dict[str, Any] | None:
+        async with self.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT * FROM ticket_history_previews
+                WHERE topic_id = %s
+                ORDER BY preview_id DESC
+                LIMIT 1
+                """,
+                (topic_id,),
+            )
+            return await cur.fetchone()
+
+    async def create_history_preview(
+        self,
+        ticket_id: int,
+        topic_id: int,
+        created_by: int | None,
+        ttl_minutes: int = 30,
+    ) -> int:
+        async with self.transaction() as cur:
+            await cur.execute(
+                """
+                INSERT INTO ticket_history_previews (
+                    ticket_id, topic_id, created_by, created_at, expires_at
+                )
+                VALUES (%s, %s, %s, UTC_TIMESTAMP(), DATE_ADD(UTC_TIMESTAMP(), INTERVAL %s MINUTE))
+                """,
+                (ticket_id, topic_id, created_by, ttl_minutes),
+            )
+            return cur.lastrowid
+
+    async def extend_history_preview(self, preview_id: int, ttl_minutes: int = 30) -> None:
+        async with self.transaction() as cur:
+            await cur.execute(
+                """
+                UPDATE ticket_history_previews
+                SET expires_at = DATE_ADD(UTC_TIMESTAMP(), INTERVAL %s MINUTE)
+                WHERE preview_id = %s
+                """,
+                (ttl_minutes, preview_id),
+            )
+
+    async def list_expired_history_previews(self) -> list[dict[str, Any]]:
+        now = _utc_now()
+        async with self.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT * FROM ticket_history_previews
+                WHERE expires_at <= %s
+                ORDER BY preview_id ASC
+                """,
+                (now,),
+            )
+            return await cur.fetchall()
+
+    async def delete_history_preview_record(self, preview_id: int) -> None:
+        async with self.transaction() as cur:
+            await cur.execute(
+                "DELETE FROM ticket_history_previews WHERE preview_id = %s",
+                (preview_id,),
+            )
+
+    async def list_archived_tickets_with_topics(self) -> list[dict[str, Any]]:
+        async with self.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT * FROM tickets
+                WHERE state = 'archived' AND topic_id IS NOT NULL
+                ORDER BY ticket_id ASC
+                """
+            )
+            return await cur.fetchall()

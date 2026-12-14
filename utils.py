@@ -10,7 +10,8 @@ from texts import TEXTS
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import Message, ReactionTypeEmoji
-
+from typing import TypeVar
+from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
 
 import asyncio
 from collections.abc import Awaitable, Callable
@@ -82,6 +83,33 @@ def format_agent_name(user) -> str:
         return f"@{user.username}"
     full = f"{user.first_name or ''} {user.last_name or ''}".strip()
     return full or str(user.id)
+
+
+
+T = TypeVar("T")
+
+
+async def retry_tg_call(
+    coro_factory: Callable[[], Awaitable[T]],
+    attempts: int = 4,
+    base_delay: float = 0.8,
+) -> T:
+    """Виконує запит до Telegram API з повторами при затримках мережі або FloodWait."""
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            return await coro_factory()
+        except TelegramRetryAfter as exc:
+            last_exc = exc
+            await asyncio.sleep(exc.retry_after + 0.5)
+        except TelegramNetworkError as exc:
+            last_exc = exc
+            if attempt == attempts - 1:
+                raise
+            await asyncio.sleep(base_delay * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
+
 
 
 def is_non_working_hours(now: datetime) -> bool:

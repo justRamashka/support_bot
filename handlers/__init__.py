@@ -57,7 +57,6 @@ class SupportStaffFilter(BaseFilter):
         self._cache[user.id] = (allowed, now + self.ttl)
         return allowed
 
-
 def setup_routers() -> Router:
     root_router = Router()
 
@@ -67,20 +66,19 @@ def setup_routers() -> Router:
     support_router = Router(name="support")
     support_router.message.filter(F.chat.id == SUPPORT_GROUP_ID, staff_filter)
     support_router.edited_message.filter(F.chat.id == SUPPORT_GROUP_ID, staff_filter)
-    support_router.message_reaction.filter(F.chat.id == SUPPORT_GROUP_ID, staff_filter)    
+    support_router.message_reaction.filter(F.chat.id == SUPPORT_GROUP_ID, staff_filter)
     support_router.callback_query.filter(F.message.chat.id == SUPPORT_GROUP_ID, staff_filter)
     support_router.include_router(support.router)
 
-    # Роутер користувачів (працює лише в приватних повідомленнях)
+    # Роутер користувачів та DM адмінів (працює лише в приватних повідомленнях)
+# Роутер користувачів (працює лише в приватних повідомленнях)
     private_router = Router(name="private")
     private_router.message.filter(F.chat.type == ChatType.PRIVATE)
-    private_router.edited_message.filter(F.chat.type == ChatType.PRIVATE)
     private_router.callback_query.filter(F.message.chat.type == ChatType.PRIVATE)
     private_router.include_routers(
         user_auth.router,
         user_menu.router,
         user_tickets.router,  # Має йти останнім, бо містить загальний хендлер @router.message()
     )
-
     root_router.include_routers(support_router, private_router)
     return root_router

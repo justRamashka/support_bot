@@ -12,9 +12,10 @@ DB_USER = os.getenv("DB_USER", "pcklub_bot")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "strong_password_here")
 DB_NAME = os.getenv("DB_NAME", "support_pcklub_bot")
 
-# State machine (Розділ 7 ТЗ)
-TICKET_REOPEN_DAYS = int(os.getenv("TICKET_REOPEN_DAYS", "3"))        # N днів на повторне відкриття resolved -> open
+# State machine
+TICKET_REOPEN_DAYS = int(os.getenv("TICKET_REOPEN_DAYS", "1"))        # 24 години на повторне відкриття resolved -> open та автоархівацію
 TICKET_AUTO_CLOSE_DAYS = int(os.getenv("TICKET_AUTO_CLOSE_DAYS", "3"))  # Автозакриття waiting_for_user -> resolved
+HISTORY_PREVIEW_TTL_MINUTES = int(os.getenv("HISTORY_PREVIEW_TTL_MINUTES", "30"))  # Час життя тимчасової гілки перегляду історії
 
 ALERT_GROUP_ID = int(os.getenv("ALERT_GROUP_ID", "0"))
 ALERT_TOPIC_ID = int(os.getenv("ALERT_TOPIC_ID", "0"))

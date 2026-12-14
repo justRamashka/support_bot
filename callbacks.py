@@ -21,4 +21,16 @@ class TicketCardCallback(CallbackData, prefix="tcard"):
 
 class UserTicketCallback(CallbackData, prefix="uticket"):
     ticket_id: int
-    action: str   # "confirm_resolved"
+    action: str   # "confirm_resolved" | "cancel_ticket" | "cancel_draft" | "reopen"
+
+
+class HistoryCallback(CallbackData, prefix="hist"):
+    action: str          # "open" | "page" | "close" | "noop"
+    target_user_id: int
+    page: int
+    ticket_id: int = 0
+
+
+class HistoryPreviewCallback(CallbackData, prefix="hprev"):
+    action: str          # "delete"
+    ticket_id: int

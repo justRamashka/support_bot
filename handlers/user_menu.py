@@ -4,8 +4,9 @@ from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from callbacks import MenuCallback, ProfileCallback
+from callbacks import MenuCallback, ProfileCallback, UserTicketCallback
 from database import ACTIVE_TICKET_STATES, Database
 from keyboards import (
     get_back_to_links_keyboard,
@@ -147,6 +148,7 @@ async def on_profile_callback(
 
         if not ticket:
             text = TEXTS[lang]["no_tickets_yet"]
+            markup = get_back_to_profile_keyboard(lang)
         else:
             state_val = ticket["state"]
             is_open = state_val in ACTIVE_TICKET_STATES
@@ -155,21 +157,33 @@ async def on_profile_callback(
             )
             status_str = status_template.format(state=state_val)
 
-            assignee_id = ticket.get("support_assignee_nickname")
-            agent_str = (
-                f"Agent #{assignee_id}"
-                if assignee_id
-                else TEXTS[lang]["agent_unassigned"]
-            )
             text = TEXTS[lang]["last_ticket_info"].format(
                 ticket_id=ticket["ticket_id"],
                 status=status_str,
-                agent=agent_str,
             )
+
+            if is_open:
+                builder = InlineKeyboardBuilder()
+                fallback = "❌ Cancel ticket" if lang == "en" else "❌ Zrušiť tiket"
+                builder.button(
+                    text=TEXTS[lang].get("btn_cancel_ticket", fallback),
+                    callback_data=UserTicketCallback(
+                        ticket_id=ticket["ticket_id"],
+                        action="cancel_ticket",
+                    ),
+                )
+                builder.button(
+                    text=TEXTS[lang]["btn_back_profile"],
+                    callback_data=ProfileCallback(action="back_profile"),
+                )
+                builder.adjust(1)
+                markup = builder.as_markup()
+            else:
+                markup = get_back_to_profile_keyboard(lang)
 
         await callback.message.edit_text(
             text=text,
-            reply_markup=get_back_to_profile_keyboard(lang),
+            reply_markup=markup,
         )
     elif action == "back_profile":
         await state.clear()

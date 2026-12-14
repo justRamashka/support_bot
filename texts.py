@@ -32,12 +32,13 @@ TEXTS = {
         "/start — Choose language and register\n"
         "/help — Show this help message\n"
         "/new_ticket — Open a new support ticket\n"
-        "/del — Delete your replied message from the active ticket\n"
+        "/close — Cancel / close your active ticket\n"
         "/profile — Open profile settings\n"
         "/menu — Open the main menu\n"
-        "/cancel — Cancel the current action\n\n"
+        "/cancel — Cancel the current action or active ticket\n\n"
         "<i>Note: You must complete registration (first and last name) before using support features.</i>"
-    ),    "en": {
+    ),
+    "en": {
         "ask_first_name": (
             "Welcome to Support! 👋\n"
             "To get help we need your first name and last name.\n"
@@ -90,16 +91,14 @@ TEXTS = {
         "last_ticket_info": (
             "🕓 <b>Last Ticket State</b>\n\n"
             "• <b>Ticket ID:</b> <code>#{ticket_id}</code>\n"
-            "• <b>Status:</b> {status}\n"
-            "• <b>Assigned agent:</b> {agent}"
+            "• <b>Status:</b> {status}"
         ),
         "status_open": "🟢 Open ({state})",
         "status_closed": "🔴 Closed ({state})",
-        "agent_unassigned": "Waiting for an agent",
         "ticket_prompt": (
             "🎫 <b>New Ticket</b>\n"
             "Please type your message or describe your issue below.\n"
-            "<i>Use /cancel if you want to discard this draft before sending.</i>"
+            "<i>Use /cancel or the button below if you want to discard this draft before sending.</i>"
         ),
         "ticket_created": (
             "🎫 <b>Ticket #{ticket_id} created</b>\n"
@@ -107,14 +106,19 @@ TEXTS = {
         ),
         "ticket_already_open": (
             "💬 You already have an active open ticket. Just send your message here "
-            "or use /cancel to discard an unsent message."
+            "or use /close (or the button below) to cancel it."
         ),
         "ticket_taken_notify": "🙋‍♂️ Agent took your ticket.",
         "ticket_resolved_notify": "✅ <b>Ticket #{ticket_id} resolved</b>",
+        "ticket_cancelled_notify": "🚫 <b>Ticket #{ticket_id} cancelled</b>",
+        "ticket_draft_cancelled": "❌ Ticket creation cancelled.",
+        "no_active_ticket_to_cancel": "ℹ️ You don't have an active ticket to cancel.",
         "ticket_closed_notify": "🔴 Your support ticket <code>#{ticket_id}</code> has been closed.",
         "ticket_reopened_notify": "🔓 <b>Ticket #{ticket_id} reopened</b>",
         "btn_confirm_resolved": "✅ Issue resolved",
         "btn_reopen_ticket": "🔓 Reopen",
+        "btn_cancel_ticket": "❌ Cancel ticket",
+        "btn_cancel_draft": "❌ Cancel",
         "ticket_confirmed_by_user": "✅ Thank you! Ticket <code>#{ticket_id}</code> has been marked as resolved and closed.",
         "ticket_already_closed": "ℹ️ This ticket is already resolved.",
         "ticket_already_open_alert": "ℹ️ This ticket is already open.",
@@ -136,10 +140,6 @@ TEXTS = {
             "• <b>Reason:</b> {reason}"
         ),
         "unbanned": "✅ Your ban has been lifted. You can contact support again.",
-        "del_reply_required": "⚠️ Reply to your own message that you want to delete.",
-        "del_not_own_or_missing": "⚠️ You can only delete your own messages sent to support (or this message is already deleted).",
-        "del_ticket_closed": "⚠️ You cannot delete messages in a closed ticket.",
-        "del_failed": "⚠️ Failed to delete the message (it may be older than 48 hours).",
     },
     "sk": {
         "ask_first_name": (
@@ -194,16 +194,14 @@ TEXTS = {
         "last_ticket_info": (
             "🕓 <b>Stav posledného tiketu</b>\n\n"
             "• <b>ID tiketu:</b> <code>#{ticket_id}</code>\n"
-            "• <b>Stav:</b> {status}\n"
-            "• <b>Priradený agent:</b> {agent}"
+            "• <b>Stav:</b> {status}"
         ),
         "status_open": "🟢 Otvorený ({state})",
         "status_closed": "🔴 Uzavretý ({state})",
-        "agent_unassigned": "Čaká na priradenie agenta",
         "ticket_prompt": (
             "🎫 <b>Nový tiket</b>\n"
             "Napíšte svoju správu alebo popíšte problém nižšie.\n"
-            "<i>Použite /cancel, ak chcete koncept pred odoslaním zrušiť.</i>"
+            "<i>Použite /cancel alebo tlačidlo nižšie, ak chcete koncept pred odoslaním zrušiť.</i>"
         ),
         "ticket_created": (
             "🎫 <b>Ticket #{ticket_id} created</b> (Tiket bol vytvorený)\n"
@@ -211,14 +209,19 @@ TEXTS = {
         ),
         "ticket_already_open": (
             "💬 Už máte otvorený aktívny tiket. Stačí napísať správu sem "
-            "alebo použiť /cancel na zrušenie neodoslanej správy."
+            "alebo použiť /close (či tlačidlo nižšie) na jeho zrušenie."
         ),
         "ticket_taken_notify": "🙋‍♂️ Agent prevzal váš tiket.",
         "ticket_resolved_notify": "✅ <b>Ticket #{ticket_id} resolved</b> (Tiket bol vyriešený)",
+        "ticket_cancelled_notify": "🚫 <b>Ticket #{ticket_id} cancelled</b> (Tiket bol zrušený)",
+        "ticket_draft_cancelled": "❌ Vytvorenie tiketu bolo zrušené.",
+        "no_active_ticket_to_cancel": "ℹ️ Nemáte žiadny aktívny tiket na zrušenie.",
         "ticket_closed_notify": "🔴 Váš tiket podpory <code>#{ticket_id}</code> bol uzavretý.",
         "ticket_reopened_notify": "🔓 <b>Ticket #{ticket_id} reopened</b> (Tiket bol znovu otvorený)",
         "btn_confirm_resolved": "✅ Problém vyriešený",
         "btn_reopen_ticket": "🔓 Reopen",
+        "btn_cancel_ticket": "❌ Zrušiť tiket",
+        "btn_cancel_draft": "❌ Zrušiť",
         "ticket_confirmed_by_user": "✅ Ďakujeme! Tiket <code>#{ticket_id}</code> bol označený ako vyriešený a uzavretý.",
         "ticket_already_closed": "ℹ️ Tento tiket je už vyriešený.",
         "ticket_already_open_alert": "ℹ️ Tento tiket je už otvorený.",
@@ -240,9 +243,5 @@ TEXTS = {
             "• <b>Dôvod:</b> {reason}"
         ),
         "unbanned": "✅ Vaše blokovanie bolo zrušené. Môžete opäť kontaktovať podporu.",
-        "del_reply_required": "⚠️ Odpovedzte (Reply) na svoju správu, ktorú chcete vymazať.",
-        "del_not_own_or_missing": "⚠️ Môžete vymazať iba svoje vlastné správy odoslané podpore (alebo už bola vymazaná).",
-        "del_ticket_closed": "⚠️ Správy v uzavretom tikete nie je možné vymazať.",
-        "del_failed": "⚠️ Správu sa nepodarilo vymazať (môže byť staršia ako 48 hodín).",
     },
 }
