@@ -8,10 +8,9 @@ from aiogram.types import Message
 
 from texts import TEXTS
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import Message, ReactionTypeEmoji
 from typing import TypeVar
-from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramRetryAfter, TelegramServerError
 
 import asyncio
 from collections.abc import Awaitable, Callable
@@ -101,8 +100,10 @@ async def retry_tg_call(
             return await coro_factory()
         except TelegramRetryAfter as exc:
             last_exc = exc
+            if attempt == attempts - 1:
+                raise
             await asyncio.sleep(exc.retry_after + 0.5)
-        except TelegramNetworkError as exc:
+        except (TelegramNetworkError, TelegramServerError) as exc:
             last_exc = exc
             if attempt == attempts - 1:
                 raise
@@ -264,7 +265,7 @@ async def set_safe_reaction(
             message_id=message_id,
             reaction=[ReactionTypeEmoji(emoji=emoji)],
         )
-    except TelegramBadRequest:
+    except TelegramAPIError:
         pass
 
 
@@ -275,7 +276,7 @@ async def set_safe_reaction(
 class AlbumMiddleware(BaseMiddleware):
     def __init__(self, latency: float = 0.5) -> None:
         self.latency = latency
-        self.album_data: dict[str, list[Message]] = {}
+        self.album_data: dict[tuple[int, str], list[Message]] = {}
 
     async def __call__(
         self,
@@ -283,15 +284,16 @@ class AlbumMiddleware(BaseMiddleware):
         event: TelegramObject,
         data: dict[str, Any],
     ) -> Any:
-        if not isinstance(event, Message) or not event.media_group_id:
+        message = getattr(event, "message", None)
+        if not isinstance(message, Message) or not message.media_group_id:
             return await handler(event, data)
 
-        group_id = event.media_group_id
+        group_id = (message.chat.id, message.media_group_id)
         if group_id in self.album_data:
-            self.album_data[group_id].append(event)
+            self.album_data[group_id].append(message)
             return None
 
-        self.album_data[group_id] = [event]
+        self.album_data[group_id] = [message]
         await asyncio.sleep(self.latency)
 
         album = sorted(self.album_data.pop(group_id, []), key=lambda m: m.message_id)
@@ -302,23 +304,9 @@ InputMediaItem = InputMediaPhoto | InputMediaVideo | InputMediaDocument | InputM
 
 def build_input_media(album: list[Message]) -> list[InputMediaItem]:
     media_group: list[InputMediaItem] = []
-    captioned_msgs = [m for m in album if m.caption]
-    single_caption_msg = captioned_msgs[0] if len(captioned_msgs) == 1 else None
-    is_document_album = bool(album and album[0].document)
-
-    for idx, msg in enumerate(album):
-        if single_caption_msg is not None:
-            target_idx = (len(album) - 1) if is_document_album else 0
-            if idx == target_idx:
-                caption = single_caption_msg.caption
-                caption_entities = single_caption_msg.caption_entities
-            else:
-                caption = None
-                caption_entities = None
-        else:
-            caption = msg.caption
-            caption_entities = msg.caption_entities
-
+    for msg in album:
+        caption = msg.caption
+        caption_entities = msg.caption_entities
         kwargs = {
             "caption": caption,
             "caption_entities": caption_entities,

@@ -7,7 +7,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import BaseFilter
 from aiogram.types import TelegramObject
 
-from config import SUPPORT_GROUP_ID
+from config import ALERT_GROUP_ID, SUPPORT_GROUP_ID
 from handlers import support, user_auth, user_menu, user_tickets
 
 
@@ -22,10 +22,11 @@ def _parse_extra_staff_ids() -> set[int]:
 
 
 EXTRA_STAFF_IDS = _parse_extra_staff_ids()
+ALLOWED_STAFF_CHATS = {cid for cid in (SUPPORT_GROUP_ID, ALERT_GROUP_ID) if cid}
 
 
 class SupportStaffFilter(BaseFilter):
-    """Дозволяє дії в SUPPORT_GROUP_ID лише адміністраторам групи або ID із SUPPORT_STAFF_IDS."""
+    """Дозволяє дії в групах підтримки лише адміністраторам SUPPORT_GROUP_ID або ID із SUPPORT_STAFF_IDS."""
 
     def __init__(self, ttl: float = 60.0) -> None:
         self.ttl = ttl
@@ -33,7 +34,7 @@ class SupportStaffFilter(BaseFilter):
 
     async def __call__(self, event: TelegramObject, bot: Bot) -> bool:
         sender_chat = getattr(event, "sender_chat", None) or getattr(event, "actor_chat", None)
-        if sender_chat and sender_chat.id == SUPPORT_GROUP_ID:
+        if sender_chat and sender_chat.id in ALLOWED_STAFF_CHATS:
             return True
 
         user = getattr(event, "from_user", None) or getattr(event, "user", None)
@@ -57,21 +58,21 @@ class SupportStaffFilter(BaseFilter):
         self._cache[user.id] = (allowed, now + self.ttl)
         return allowed
 
+
 def setup_routers() -> Router:
     root_router = Router()
 
     staff_filter = SupportStaffFilter()
 
-    # Роутер групи підтримки (працює лише в супергрупі SUPPORT_GROUP_ID для адмінів/сапорту)
+    # Роутер підтримки (працює в SUPPORT_GROUP_ID та ALERT_GROUP_ID для адмінів)
     support_router = Router(name="support")
-    support_router.message.filter(F.chat.id == SUPPORT_GROUP_ID, staff_filter)
-    support_router.edited_message.filter(F.chat.id == SUPPORT_GROUP_ID, staff_filter)
-    support_router.message_reaction.filter(F.chat.id == SUPPORT_GROUP_ID, staff_filter)
-    support_router.callback_query.filter(F.message.chat.id == SUPPORT_GROUP_ID, staff_filter)
+    support_router.message.filter(F.chat.id.in_(ALLOWED_STAFF_CHATS), staff_filter)
+    support_router.edited_message.filter(F.chat.id.in_(ALLOWED_STAFF_CHATS), staff_filter)
+    support_router.message_reaction.filter(F.chat.id.in_(ALLOWED_STAFF_CHATS), staff_filter)
+    support_router.callback_query.filter(F.message.chat.id.in_(ALLOWED_STAFF_CHATS), staff_filter)
     support_router.include_router(support.router)
 
-    # Роутер користувачів та DM адмінів (працює лише в приватних повідомленнях)
-# Роутер користувачів (працює лише в приватних повідомленнях)
+    # Роутер користувачів (працює лише в приватних повідомленнях)
     private_router = Router(name="private")
     private_router.message.filter(F.chat.type == ChatType.PRIVATE)
     private_router.callback_query.filter(F.message.chat.type == ChatType.PRIVATE)

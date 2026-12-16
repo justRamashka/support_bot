@@ -1,0 +1,5 @@
+**
+!/*.py
+!handlers/
+!handlers/*.py
+!requirements.txt

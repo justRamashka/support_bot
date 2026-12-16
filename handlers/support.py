@@ -1,3 +1,5 @@
+import logging
+from delivery import forward_items, record_failure, register_items
 import asyncio
 import html
 from collections import defaultdict
@@ -21,6 +23,7 @@ from aiogram.types import (
 
 from callbacks import HistoryCallback, HistoryPreviewCallback, TicketCardCallback
 from config import (
+    ALERT_GROUP_ID,
     HISTORY_PREVIEW_TTL_MINUTES,
     SUPPORT_GROUP_ID,
     SUPPORT_TIMEZONE,
@@ -38,10 +41,9 @@ from keyboards import (
     sync_ticket_alert,
     update_ticket_card,
 )
+from tasks import delete_ticket_topic_and_alert
 from texts import TEXTS
 from utils import (
-    build_input_media,
-    extract_message_payload,
     format_agent_name,
     format_ban_until,
     parse_ban_duration,
@@ -53,9 +55,7 @@ _ticket_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 _history_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 router = Router(name="support")
-router.message.filter(F.chat.id == SUPPORT_GROUP_ID)
-router.edited_message.filter(F.chat.id == SUPPORT_GROUP_ID)
-router.callback_query.filter(F.message.chat.id == SUPPORT_GROUP_ID)
+SUPPORT_OR_ALERT_CHATS = {cid for cid in (SUPPORT_GROUP_ID, ALERT_GROUP_ID) if cid}
 
 COPYABLE_CONTENT_TYPES = {
     ContentType.TEXT,
@@ -115,11 +115,18 @@ async def resolve_ticket_context(
     db: Database,
 ) -> tuple[int | None, dict | None]:
     """Повертає (user_id, ticket_dict | None) за топіком або reply-повідомленням."""
+    if message.chat.id == ALERT_GROUP_ID:
+        if message.reply_to_message:
+            ticket = await db.get_ticket_by_alert_msg(message.reply_to_message.message_id)
+            if ticket:
+                return ticket["user_id"], ticket
+        return None, None
+
     if message.message_thread_id:
         ticket = await db.get_ticket_by_topic(message.message_thread_id)
         if ticket:
             return ticket["user_id"], ticket
-    if message.reply_to_message:
+    if message.reply_to_message and message.reply_to_message.message_id != message.message_thread_id:
         msg_record = await db.get_message_by_tg(
             SUPPORT_GROUP_ID,
             message.reply_to_message.message_id,
@@ -357,7 +364,18 @@ async def _replay_ticket_to_preview_topic(
         await asyncio.sleep(0.15)
 
 
-@router.message(Command("history"))
+async def _safe_callback_answer(
+    callback: CallbackQuery,
+    text: str | None = None,
+    show_alert: bool = False,
+) -> None:
+    try:
+        await callback.answer(text=text, show_alert=show_alert)
+    except TelegramBadRequest:
+        pass
+
+
+@router.message(F.chat.id.in_(SUPPORT_OR_ALERT_CHATS), Command("history"))
 async def cmd_support_history(
     message: Message,
     command: CommandObject,
@@ -377,7 +395,8 @@ async def cmd_support_history(
 
     if not target_user_id:
         await message.reply(
-            "⚠️ Usage: <code>/history &lt;user_id&gt;</code> (or use <code>/history</code> without arguments inside a ticket topic)."
+            "⚠️ Usage: <code>/history &lt;user_id&gt;</code> "
+            "(or use <code>/history</code> inside a ticket topic or as a reply to a ticket alert)."
         )
         return
 
@@ -406,17 +425,7 @@ async def cmd_support_history(
     )
 
 
-async def _safe_callback_answer(
-    callback: CallbackQuery,
-    text: str | None = None,
-    show_alert: bool = False,
-) -> None:
-    try:
-        await callback.answer(text=text, show_alert=show_alert)
-    except TelegramBadRequest:
-        pass
-
-@router.callback_query(HistoryCallback.filter())
+@router.callback_query(F.message.chat.id.in_(SUPPORT_OR_ALERT_CHATS), HistoryCallback.filter())
 async def on_history_action(
     callback: CallbackQuery,
     callback_data: HistoryCallback,
@@ -558,7 +567,8 @@ async def on_history_action(
                 pass
             await _safe_callback_answer(callback)
 
-@router.callback_query(HistoryPreviewCallback.filter(F.action == "delete"))
+
+@router.callback_query(F.message.chat.id == SUPPORT_GROUP_ID, HistoryPreviewCallback.filter(F.action == "delete"))
 async def on_history_preview_delete(
     callback: CallbackQuery,
     callback_data: HistoryPreviewCallback,
@@ -584,7 +594,7 @@ async def on_history_preview_delete(
         pass
 
 
-@router.callback_query(TicketCardCallback.filter())
+@router.callback_query(F.message.chat.id == SUPPORT_GROUP_ID, TicketCardCallback.filter())
 async def on_ticket_card_action(
     callback: CallbackQuery,
     callback_data: TicketCardCallback,
@@ -610,7 +620,9 @@ async def on_ticket_card_action(
                 await callback.answer("Ticket is already assigned.")
                 return
 
-            await db.assign_ticket(ticket_id, agent.id)
+            if not await db.assign_ticket(ticket_id, agent.id):
+                await callback.answer("Ticket already assigned or closed.", show_alert=True)
+                return
             await update_ticket_card(bot, db, ticket_id)
             await sync_ticket_alert(bot, db, ticket_id)
 
@@ -659,7 +671,7 @@ async def on_ticket_card_action(
                     await bot.send_message(
                         chat_id=SUPPORT_GROUP_ID,
                         message_thread_id=topic_id,
-                        text="🔓 <i>Ticket unassigned. New user messages will notify all agents again.</i>",
+                        text="🔓 <i>Ticket unassigned. New user messages will notify all admins again.</i>",
                     )
                 except TelegramBadRequest:
                     pass
@@ -667,12 +679,15 @@ async def on_ticket_card_action(
             await callback.answer("Ticket unassigned (returned to queue)")
 
         elif action == "close":
-            await db.change_ticket_state(
-                ticket_id,
-                "resolved",
-                actor_type="support",
-                actor_tg_id=agent.id,
-            )
+            if ticket["state"] in CLOSED_TICKET_STATES:
+                await callback.answer("Ticket already closed.")
+                return
+            if not await db.change_ticket_state(
+                ticket_id, "resolved", actor_type="support", actor_tg_id=agent.id,
+                expected_state=ticket["state"],
+            ):
+                await callback.answer("Ticket updated. Please retry.", show_alert=True)
+                return
             await update_ticket_card(bot, db, ticket_id)
             await sync_ticket_alert(bot, db, ticket_id)
 
@@ -713,21 +728,13 @@ async def on_ticket_card_action(
             now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
             last_mod: datetime = ticket["last_state_modification"]
             if ticket["state"] == "resolved" and (now_utc - last_mod) > timedelta(days=TICKET_REOPEN_DAYS):
-                await db.change_ticket_state(
-                    ticket_id,
-                    "archived",
-                    actor_type="system",
-                )
-                if topic_id:
-                    try:
-                        await bot.delete_forum_topic(
-                            chat_id=SUPPORT_GROUP_ID,
-                            message_thread_id=topic_id,
-                        )
-                    except TelegramBadRequest:
-                        pass
-                    await db.clear_ticket_topic(ticket_id)
-                await sync_ticket_alert(bot, db, ticket_id)
+                if not await db.change_ticket_state(
+                    ticket_id, "archived", actor_type="system", expected_state="resolved",
+                    older_than=now_utc - timedelta(days=TICKET_REOPEN_DAYS),
+                ):
+                    await callback.answer("Ticket updated. Please retry.", show_alert=True)
+                    return
+                await delete_ticket_topic_and_alert(bot, db, ticket, reason="reopen_expired")
                 await callback.answer(
                     f"Cannot reopen: more than {TICKET_REOPEN_DAYS} day(s) passed. Ticket archived.",
                     show_alert=True,
@@ -742,12 +749,12 @@ async def on_ticket_card_action(
                 )
                 return
 
-            await db.change_ticket_state(
-                ticket_id,
-                "open",
-                actor_type="support",
-                actor_tg_id=agent.id,
-            )
+            if not await db.change_ticket_state(
+                ticket_id, "open", actor_type="support", actor_tg_id=agent.id,
+                expected_state=ticket["state"],
+            ):
+                await callback.answer("Ticket updated. Please retry.", show_alert=True)
+                return
             await update_ticket_card(bot, db, ticket_id)
             await sync_ticket_alert(bot, db, ticket_id)
 
@@ -779,7 +786,7 @@ async def on_ticket_card_action(
             await callback.answer("Ticket reopened")
 
 
-@router.message(Command("ban"))
+@router.message(F.chat.id == SUPPORT_GROUP_ID, Command("ban"))
 async def cmd_support_ban(
     message: Message,
     command: CommandObject,
@@ -838,7 +845,7 @@ async def cmd_support_ban(
             pass
 
 
-@router.message(Command("unban"))
+@router.message(F.chat.id == SUPPORT_GROUP_ID, Command("unban"))
 async def cmd_support_unban(message: Message, bot: Bot, db: Database) -> None:
     target_user_id, ticket = await resolve_ticket_context(message, db)
     if not target_user_id:
@@ -868,7 +875,7 @@ async def cmd_support_unban(message: Message, bot: Bot, db: Database) -> None:
         pass
 
 
-@router.message(Command("del"))
+@router.message(F.chat.id == SUPPORT_GROUP_ID, Command("del"))
 async def cmd_support_del(message: Message, bot: Bot, db: Database) -> None:
     if not message.reply_to_message:
         await message.reply("⚠️ Reply to the message you want to delete for both sides.")
@@ -918,34 +925,31 @@ async def cmd_support_del(message: Message, bot: Bot, db: Database) -> None:
         pass
 
 
-@router.message(Command("note"))
-async def cmd_support_note(
-    message: Message,
-    command: CommandObject,
+async def _is_reply_to_user_message(
+    bot: Bot,
     db: Database,
-) -> None:
-    target_user_id, ticket = await resolve_ticket_context(message, db)
-    if not ticket:
-        await message.reply("⚠️ Use this command inside a ticket topic or reply to a ticket message.")
-        return
+    ticket: dict,
+    reply_msg: Message,
+) -> bool:
+    """Перевіряє, чи є reply_msg повідомленням користувача у гілці тікета."""
+    ticket_id = ticket["ticket_id"]
+    topic_id = ticket.get("topic_id")
 
-    if not command.args or not command.args.strip():
-        await message.reply("⚠️ Usage: <code>/note &lt;internal note text&gt;</code>")
-        return
+    # У форум-топіках Telegram автоматично ставить reply на сервісне повідомлення створення гілки
+    if topic_id and reply_msg.message_id == topic_id:
+        return False
 
-    note_text = command.args.strip()
-    await db.add_log(
-        actor_type="support",
-        actor_tg_id=message.from_user.id if message.from_user else None,
-        action="internal_note",
-        ticket_id=ticket["ticket_id"],
-        target_user_id=target_user_id,
-        details={"note": note_text, "topic_msg_id": message.message_id},
-    )
-    await message.reply("📝 <i>Internal note saved (not sent to user).</i>")
+    # Картка тікета не є повідомленням користувача
+    if reply_msg.message_id == ticket.get("card_message_id"):
+        return False
+
+    # Only route replies to a recorded user message, including individual album items.
+    row = await db.get_message_by_tg(SUPPORT_GROUP_ID, reply_msg.message_id)
+    return bool(row and row["ticket_id"] == ticket_id and row["direction"] == "to_support"
+                and not row["deleted_at"])
 
 
-@router.message(F.content_type.in_(COPYABLE_CONTENT_TYPES))
+@router.message(F.chat.id == SUPPORT_GROUP_ID, F.content_type.in_(COPYABLE_CONTENT_TYPES))
 async def relay_support_to_user(
     message: Message,
     bot: Bot,
@@ -962,6 +966,20 @@ async def relay_support_to_user(
     if not ticket:
         return
 
+    items = album or [message]
+    reply_msg = next(
+        (
+            m.reply_to_message
+            for m in items
+            if m.reply_to_message and m.reply_to_message.message_id != topic_id
+        ),
+        None,
+    )
+
+    # Якщо адмін не зробив reply на повідомлення користувача — це внутрішнє спілкування адмінів у гілці
+    if not reply_msg or not await _is_reply_to_user_message(bot, db, ticket, reply_msg):
+        return
+
     if ticket["state"] in CLOSED_TICKET_STATES:
         await message.reply(
             "⚠️ This ticket is <b>closed</b>. Click <b>Open ticket</b> on the card above before replying."
@@ -974,30 +992,12 @@ async def relay_support_to_user(
     user_record = await db.get_user(target_user_id)
     user_lang = user_record["lang"] if user_record else "en"
 
-    items = album or [message]
-    caption_msg = next((m for m in items if m.caption or m.text), items[0])
-    content_type, text, _ = extract_message_payload(caption_msg)
-
-    db_msg_id = await db.register_message(
-        ticket_id=ticket_id,
-        user_id=target_user_id,
-        direction="to_user",
-        content_type=content_type,
-        text=text,
-        status="pending",
-        topic_msg_id=items[0].message_id,
-        actor_tg_id=agent_id,
-    )
-    for item in items:
-        _, _, attachment = extract_message_payload(item)
-        if attachment:
-            await db.add_attachment(message_id=db_msg_id, **attachment)
-
+    ids = await register_items(db, ticket_id, target_user_id, items,
+                               to_support=False, actor_id=agent_id)
     try:
-        # 1. Якщо тікет ще новий або без призначеного агента — беремо в роботу (new -> open)
+        # 1. Якщо тікет ще новий або без призначеного адміна — беремо в роботу (new -> open)
         was_unassigned = ticket.get("support_assignee_nickname") is None
-        if (ticket["state"] == "new" or was_unassigned) and agent_id:
-            await db.assign_ticket(ticket_id, agent_id)
+        if was_unassigned and agent_id and await db.assign_ticket(ticket_id, agent_id):
             await update_ticket_card(bot, db, ticket_id)
             await sync_ticket_alert(bot, db, ticket_id)
 
@@ -1018,40 +1018,15 @@ async def relay_support_to_user(
 
             ticket["state"] = "open"
 
-        # 2. Пересилаємо альбом або одиночне повідомлення юзеру
-        if album:
-            sent_msgs = await retry_tg_call(
-                lambda: bot.send_media_group(
-                    chat_id=target_user_id,
-                    media=build_input_media(album),
-                )
-            )
-            await db.update_message(
-                db_msg_id,
-                status="delivered",
-                user_chat_msg_id=sent_msgs[0].message_id,
-            )
-            await retry_tg_call(
-                lambda: bot.send_message(
-                    chat_id=target_user_id,
-                    text="📎 <i>Attachments sent.</i>",
-                    reply_markup=get_user_resolve_keyboard(user_lang, ticket_id),
-                )
-            )
-        else:
-            copied = await retry_tg_call(
-                lambda: bot.copy_message(
-                    chat_id=target_user_id,
-                    from_chat_id=SUPPORT_GROUP_ID,
-                    message_id=message.message_id,
-                    reply_markup=get_user_resolve_keyboard(user_lang, ticket_id),
-                )
-            )
-            await db.update_message(
-                db_msg_id,
-                status="delivered",
-                user_chat_msg_id=copied.message_id,
-            )
+        keyboard = get_user_resolve_keyboard(user_lang, ticket_id)
+        await forward_items(bot, db, items, ids, target_user_id, keyboard=keyboard)
+        if len(items) > 1:
+            try:
+                await retry_tg_call(lambda: bot.send_message(
+                    chat_id=target_user_id, text="📎 <i>Attachments sent.</i>",
+                    reply_markup=keyboard))
+            except TelegramAPIError:
+                logging.warning("Cannot send resolve keyboard for ticket %s", ticket_id)
 
         await db.mark_ticket_messages_answered(ticket_id)
 
@@ -1060,30 +1035,21 @@ async def relay_support_to_user(
                 ticket_id,
                 "waiting_for_user",
                 actor_type="support",
-                actor_tg_id=agent_id,
+                actor_tg_id=agent_id, expected_state="open",
             )
             await update_ticket_card(bot, db, ticket_id)
             await sync_ticket_alert(bot, db, ticket_id)
 
     except TelegramForbiddenError as exc:
+        await record_failure(db, ticket_id, ids, target_user_id, exc)
         await mark_user_blocked_and_notify(
-            bot, db, ticket_id, topic_id, target_user_id, str(exc)
-        )
-
+            bot, db, ticket_id, topic_id, target_user_id, str(exc))
     except TelegramAPIError as exc:
-        await db.add_log(
-            actor_type="system",
-            action="message_delivery_failed",
-            ticket_id=ticket_id,
-            message_id=db_msg_id,
-            target_user_id=target_user_id,
-            details={"error": str(exc)},
-            level="error",
-        )
-        await message.reply(f"⚠️ Failed to deliver message to user: {html.escape(str(exc))}")
+        await record_failure(db, ticket_id, ids, target_user_id, exc)
+        await message.reply("⚠️ Delivery could not be confirmed. Please check and retry.")
 
 
-@router.edited_message()
+@router.edited_message(F.chat.id == SUPPORT_GROUP_ID)
 async def sync_support_edit_to_user(
     edited_message: Message,
     bot: Bot,
@@ -1152,7 +1118,7 @@ async def sync_support_edit_to_user(
         pass
 
 
-@router.message_reaction()
+@router.message_reaction(F.chat.id == SUPPORT_GROUP_ID)
 async def sync_admin_reaction_to_user(
     event: MessageReactionUpdated,
     bot: Bot,

@@ -1,3 +1,4 @@
+from health import WORKER
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
@@ -18,51 +19,31 @@ from texts import TEXTS
 logger = logging.getLogger(__name__)
 
 
-def _is_topic_already_gone(exc: Exception) -> bool:
-    err = str(exc).lower()
-    return any(
-        marker in err
-        for marker in (
-            "message thread not found",
-            "topic_deleted",
-            "topic_id_invalid",
-            "thread not found",
-        )
+def _is_topic_already_gone(exc: TelegramAPIError) -> bool:
+    # Invalid IDs and permission failures do not confirm deletion.
+    return isinstance(exc, TelegramBadRequest) and (
+        exc.message.strip().lower().removeprefix("bad request: ")
+        in {"message thread not found", "thread not found", "topic_deleted"}
     )
 
 
-async def _delete_ticket_topic_and_alert(bot: Bot, db: Database, ticket: dict, reason: str) -> None:
+async def delete_ticket_topic_and_alert(bot: Bot, db: Database, ticket: dict, reason: str) -> None:
     ticket_id = ticket["ticket_id"]
     topic_id = ticket.get("topic_id")
 
     if topic_id:
-        deleted_ok = False
         try:
-            await bot.delete_forum_topic(
-                chat_id=SUPPORT_GROUP_ID,
-                message_thread_id=topic_id,
+            deleted_ok = await bot.delete_forum_topic(
+                chat_id=SUPPORT_GROUP_ID, message_thread_id=topic_id,
             )
-            deleted_ok = True
-        except TelegramBadRequest as exc:
-            if _is_topic_already_gone(exc):
-                deleted_ok = True
-            else:
-                logger.error(
-                    "Cannot delete forum topic %s for ticket #%s (check 'Delete messages' admin right): %s",
-                    topic_id,
-                    ticket_id,
-                    exc,
-                )
+        except TelegramAPIError as exc:
+            deleted_ok = _is_topic_already_gone(exc)
+            if not deleted_ok:
+                logger.warning("Cannot delete topic %s for ticket #%s, will retry: %s",
+                               topic_id, ticket_id, exc)
 
         if deleted_ok:
-            await db.clear_ticket_topic(ticket_id)
-            await db.add_log(
-                actor_type="system",
-                action="topic_deleted",
-                ticket_id=ticket_id,
-                target_user_id=ticket["user_id"],
-                details={"topic_id": topic_id, "reason": reason},
-            )
+            await db.clear_ticket_topic(ticket_id, topic_id, ticket["user_id"], reason)
 
     alert_msg_id = ticket.get("alert_message_id")
     if alert_msg_id and ALERT_GROUP_ID:
@@ -71,8 +52,8 @@ async def _delete_ticket_topic_and_alert(bot: Bot, db: Database, ticket: dict, r
                 chat_id=ALERT_GROUP_ID,
                 message_id=alert_msg_id,
             )
-        except TelegramBadRequest:
-            pass
+        except TelegramAPIError as exc:
+            logger.warning("Cannot delete alert for ticket #%s: %s", ticket_id, exc)
 
 
 async def process_stale_tickets(bot: Bot, db: Database) -> None:
@@ -87,7 +68,11 @@ async def process_stale_tickets(bot: Bot, db: Database) -> None:
         topic_id = ticket.get("topic_id")
         user_id = ticket["user_id"]
 
-        await db.change_ticket_state(ticket_id, "resolved", actor_type="system")
+        if not await db.change_ticket_state(
+            ticket_id, "resolved", actor_type="system",
+            expected_state="waiting_for_user", older_than=auto_close_cutoff,
+        ):
+            continue
         await update_ticket_card(bot, db, ticket_id)
         await sync_ticket_alert(bot, db, ticket_id)
 
@@ -121,15 +106,20 @@ async def process_stale_tickets(bot: Bot, db: Database) -> None:
     archive_cutoff = now_utc - timedelta(days=TICKET_REOPEN_DAYS)
     stale_resolved = await db.list_stale_tickets("resolved", archive_cutoff)
 
+    # Snapshot retries before archiving so a failed deletion waits until the next pass.
+    legacy_archived = await db.list_archived_tickets_with_topics()
     for ticket in stale_resolved:
-        await db.change_ticket_state(ticket["ticket_id"], "archived", actor_type="system")
-        await _delete_ticket_topic_and_alert(bot, db, ticket, reason="archived_after_24h")
+        if not await db.change_ticket_state(
+            ticket["ticket_id"], "archived", actor_type="system",
+            expected_state="resolved", older_than=archive_cutoff,
+        ):
+            continue
+        await delete_ticket_topic_and_alert(bot, db, ticket, reason="archived_after_24h")
         await asyncio.sleep(0.2)
 
     # 3. Очищення гілок для тікетів, які вже мали стан archived до цього оновлення
-    legacy_archived = await db.list_archived_tickets_with_topics()
     for ticket in legacy_archived:
-        await _delete_ticket_topic_and_alert(bot, db, ticket, reason="legacy_archived_cleanup")
+        await delete_ticket_topic_and_alert(bot, db, ticket, reason="legacy_archived_cleanup")
         await asyncio.sleep(0.2)
 
     # 4. Автовидалення тимчасових гілок перегляду історії (/history) через 30 хвилин
@@ -161,6 +151,7 @@ async def ticket_lifecycle_worker(bot: Bot, db: Database, interval_seconds: int 
     while True:
         try:
             await process_stale_tickets(bot, db)
+            WORKER.touch()
         except asyncio.CancelledError:
             raise
         except Exception as exc:

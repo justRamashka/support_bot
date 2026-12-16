@@ -1,0 +1,36 @@
+services:
+  testdb:
+    image: mariadb:11
+    environment:
+      MARIADB_DATABASE: support_pcklub_bot
+      MARIADB_USER: tester
+      MARIADB_PASSWORD: test_only
+      MARIADB_ROOT_PASSWORD: disposable
+    tmpfs:
+      - /var/lib/mysql
+    volumes:
+      - ../schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      retries: 20
+  tests:
+    image: support-bot-review:local
+    pull_policy: never
+    working_dir: /suite
+    command: python -m unittest discover -v -s tests
+    environment:
+      DB_HOST: testdb
+      DB_USER: tester
+      DB_PASSWORD: test_only
+      DB_NAME: support_pcklub_bot
+      SUPPORT_GROUP_ID: "-123"
+      TEST_ISOLATED: "1"
+    volumes:
+      - ${SUITE_DIR:?Run tests/run.sh}:/suite:ro
+    depends_on:
+      testdb:
+        condition: service_healthy
+networks:
+  default:
+    internal: true

@@ -108,7 +108,7 @@ TEXTS = {
             "💬 You already have an active open ticket. Just send your message here "
             "or use /close (or the button below) to cancel it."
         ),
-        "ticket_taken_notify": "🙋‍♂️ Agent took your ticket.",
+        "ticket_taken_notify": "🙋‍♂️ Admin took your ticket.",
         "ticket_resolved_notify": "✅ <b>Ticket #{ticket_id} resolved</b>",
         "ticket_cancelled_notify": "🚫 <b>Ticket #{ticket_id} cancelled</b>",
         "ticket_draft_cancelled": "❌ Ticket creation cancelled.",
@@ -211,7 +211,7 @@ TEXTS = {
             "💬 Už máte otvorený aktívny tiket. Stačí napísať správu sem "
             "alebo použiť /close (či tlačidlo nižšie) na jeho zrušenie."
         ),
-        "ticket_taken_notify": "🙋‍♂️ Agent prevzal váš tiket.",
+        "ticket_taken_notify": "🙋‍♂️ Admin prevzal váš tiket.",
         "ticket_resolved_notify": "✅ <b>Ticket #{ticket_id} resolved</b> (Tiket bol vyriešený)",
         "ticket_cancelled_notify": "🚫 <b>Ticket #{ticket_id} cancelled</b> (Tiket bol zrušený)",
         "ticket_draft_cancelled": "❌ Vytvorenie tiketu bolo zrušené.",

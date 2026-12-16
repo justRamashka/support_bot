@@ -1,3 +1,5 @@
+import logging
+from delivery import forward_items, record_failure, register_items
 import html
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -24,10 +26,9 @@ from keyboards import (
     update_ticket_card,
 )
 from states import TicketStates
+from tasks import delete_ticket_topic_and_alert
 from texts import TEXTS
 from utils import (
-    build_input_media,
-    extract_message_payload,
     format_ban_until,
     retry_tg_call,
     send_unregistered_warning,
@@ -149,12 +150,12 @@ async def close_ticket_by_user(
     ticket_id = ticket["ticket_id"]
     topic_id = ticket.get("topic_id")
 
-    await db.change_ticket_state(
-        ticket_id,
-        "resolved",
-        actor_type="user",
-        actor_tg_id=user_id,
-    )
+    if not await db.change_ticket_state(
+        ticket_id, "resolved", actor_type="user", actor_tg_id=user_id,
+        expected_state=ticket["state"],
+    ):
+        await reply_target.answer("Ticket updated. Please retry.")
+        return
     await update_ticket_card(bot, db, ticket_id)
     await sync_ticket_alert(bot, db, ticket_id)
 
@@ -404,35 +405,13 @@ async def on_user_reopen_ticket(
     last_mod: datetime = ticket["last_state_modification"]
     if ticket["state"] == "archived" or (now_utc - last_mod) > timedelta(days=TICKET_REOPEN_DAYS):
         if ticket["state"] == "resolved":
-            await db.change_ticket_state(ticket_id, "archived", actor_type="system")
-            if topic_id:
-                try:
-                    await bot.delete_forum_topic(
-                        chat_id=SUPPORT_GROUP_ID,
-                        message_thread_id=topic_id,
-                    )
-                except TelegramBadRequest:
-                    pass
-                await db.clear_ticket_topic(ticket_id)
-                await db.add_log(
-                    actor_type="system",
-                    action="topic_deleted",
-                    ticket_id=ticket_id,
-                    target_user_id=user_id,
-                    details={"topic_id": topic_id, "reason": "reopen_expired_after_24h"},
-                )
-
-            alert_msg_id = ticket.get("alert_message_id")
-            if alert_msg_id:
-                from config import ALERT_GROUP_ID
-                if ALERT_GROUP_ID:
-                    try:
-                        await bot.delete_message(
-                            chat_id=ALERT_GROUP_ID,
-                            message_id=alert_msg_id,
-                        )
-                    except TelegramBadRequest:
-                        pass
+            if not await db.change_ticket_state(
+                ticket_id, "archived", actor_type="system", expected_state="resolved",
+                older_than=now_utc - timedelta(days=TICKET_REOPEN_DAYS),
+            ):
+                await callback.answer("Ticket updated. Please retry.", show_alert=True)
+                return
+            await delete_ticket_topic_and_alert(bot, db, ticket, reason="reopen_expired")
 
         try:
             await callback.message.edit_reply_markup(reply_markup=None)
@@ -452,12 +431,12 @@ async def on_user_reopen_ticket(
         )
         return
 
-    await db.change_ticket_state(
-        ticket_id,
-        "open",
-        actor_type="user",
-        actor_tg_id=user_id,
-    )
+    if not await db.change_ticket_state(
+        ticket_id, "open", actor_type="user", actor_tg_id=user_id,
+        expected_state=ticket["state"],
+    ):
+        await callback.answer("Ticket updated. Please retry.", show_alert=True)
+        return
     await update_ticket_card(bot, db, ticket_id)
     await sync_ticket_alert(bot, db, ticket_id)
 
@@ -573,75 +552,20 @@ async def create_ticket_and_send_first_message(
         )
         return
 
-    await sync_ticket_alert(bot, db, ticket_id)
-
     try:
+        await sync_ticket_alert(bot, db, ticket_id)
         await bot.pin_chat_message(
             chat_id=SUPPORT_GROUP_ID,
             message_id=card_msg.message_id,
             disable_notification=True,
         )
-    except TelegramBadRequest:
-        pass
+    except TelegramAPIError:
+        logging.warning("Cannot publish alert or pin ticket %s", ticket_id)
 
     await state.clear()
 
-    items = album or [message]
-    caption_msg = next((m for m in items if m.caption or m.text), items[0])
-    content_type, text, _ = extract_message_payload(caption_msg)
-
-    db_msg_id = await db.register_message(
-        ticket_id=ticket_id,
-        user_id=user_id,
-        direction="to_support",
-        content_type=content_type,
-        text=text,
-        status="pending",
-        user_chat_msg_id=items[0].message_id,
-        actor_tg_id=user_id,
-    )
-    for item in items:
-        _, _, attachment = extract_message_payload(item)
-        if attachment:
-            await db.add_attachment(message_id=db_msg_id, **attachment)
-
-    try:
-        if album:
-            sent_msgs = await retry_tg_call(
-                lambda: bot.send_media_group(
-                    chat_id=SUPPORT_GROUP_ID,
-                    message_thread_id=topic_id,
-                    media=build_input_media(album),
-                )
-            )
-            sent_topic_msg_id = sent_msgs[0].message_id
-        else:
-            copied = await retry_tg_call(
-                lambda: bot.copy_message(
-                    chat_id=SUPPORT_GROUP_ID,
-                    from_chat_id=user_id,
-                    message_id=message.message_id,
-                    message_thread_id=topic_id,
-                )
-            )
-            sent_topic_msg_id = copied.message_id
-
-        await db.update_message(
-            db_msg_id,
-            status="delivered",
-            topic_msg_id=sent_topic_msg_id,
-        )
-        await set_safe_reaction(bot, user_id, items[0].message_id, "👍")
-    except TelegramAPIError as exc:
-        await db.add_log(
-            actor_type="system",
-            action="message_delivery_failed",
-            ticket_id=ticket_id,
-            message_id=db_msg_id,
-            target_user_id=user_id,
-            details={"error": str(exc)},
-            level="error",
-        )
+    if not await deliver_to_support(bot, db, message, album, user, ticket_preview):
+        return
 
     await message.answer(
         text=TEXTS[lang]["ticket_created"].format(ticket_id=ticket_id),
@@ -690,147 +614,61 @@ async def handle_user_messages(
         topic_id = active_ticket["topic_id"]
 
         if active_ticket["state"] == "waiting_for_user":
-            await db.change_ticket_state(
-                ticket_id,
-                "open",
-                actor_type="user",
-                actor_tg_id=user_id,
-            )
+            if not await db.change_ticket_state(
+                ticket_id, "open", actor_type="user", actor_tg_id=user_id,
+                expected_state="waiting_for_user",
+            ):
+                await message.answer(TEXTS[lang]["no_active_ticket_prompt"],
+                                     reply_markup=get_write_to_pcklub_keyboard(lang))
+                return
             await update_ticket_card(bot, db, ticket_id)
             await sync_ticket_alert(bot, db, ticket_id)
 
-        items = album or [message]
-        caption_msg = next((m for m in items if m.caption or m.text), items[0])
-        content_type, text, _ = extract_message_payload(caption_msg)
-
-        db_msg_id = await db.register_message(
-            ticket_id=ticket_id,
-            user_id=user_id,
-            direction="to_support",
-            content_type=content_type,
-            text=text,
-            status="pending",
-            user_chat_msg_id=items[0].message_id,
-            actor_tg_id=user_id,
-        )
-        for item in items:
-            _, _, attachment = extract_message_payload(item)
-            if attachment:
-                await db.add_attachment(message_id=db_msg_id, **attachment)
-
-        assignee_id = active_ticket.get("support_assignee_nickname")
-        is_assigned = assignee_id is not None
-
-        try:
-            if album:
-                sent_msgs = await retry_tg_call(
-                    lambda: bot.send_media_group(
-                        chat_id=SUPPORT_GROUP_ID,
-                        message_thread_id=topic_id,
-                        media=build_input_media(album),
-                        disable_notification=is_assigned,
-                    )
-                )
-                sent_topic_msg_id = sent_msgs[0].message_id
-            else:
-                copied = await retry_tg_call(
-                    lambda: bot.copy_message(
-                        chat_id=SUPPORT_GROUP_ID,
-                        from_chat_id=user_id,
-                        message_id=message.message_id,
-                        message_thread_id=topic_id,
-                        disable_notification=is_assigned,
-                    )
-                )
-                sent_topic_msg_id = copied.message_id
-
-            await db.update_message(
-                db_msg_id,
-                status="delivered",
-                topic_msg_id=sent_topic_msg_id,
-            )
-            await set_safe_reaction(bot, user_id, items[0].message_id, "👍")
-
-            if assignee_id:
-                try:
-                    await bot.send_message(
-                        chat_id=SUPPORT_GROUP_ID,
-                        message_thread_id=topic_id,
-                        text=f'🔔 <a href="tg://user?id={assignee_id}">New reply from user</a>',
-                    )
-                except TelegramBadRequest:
-                    pass
-
-        except TelegramAPIError as exc:
-            if is_topic_missing_error(exc):
-                username = f"@{message.from_user.username}" if message.from_user.username else "—"
-                new_topic_id = await recover_deleted_topic(
-                    bot=bot,
-                    db=db,
-                    ticket=active_ticket,
-                    user=user,
-                    username=username,
-                    old_topic_id=topic_id,
-                    error_text=str(exc),
-                )
-                if new_topic_id:
-                    if album:
-                        sent_msgs = await retry_tg_call(
-                            lambda: bot.send_media_group(
-                                chat_id=SUPPORT_GROUP_ID,
-                                message_thread_id=new_topic_id,
-                                media=build_input_media(album),
-                                disable_notification=is_assigned,
-                            )
-                        )
-                        sent_topic_msg_id = sent_msgs[0].message_id
-                    else:
-                        copied = await retry_tg_call(
-                            lambda: bot.copy_message(
-                                chat_id=SUPPORT_GROUP_ID,
-                                from_chat_id=user_id,
-                                message_id=message.message_id,
-                                message_thread_id=new_topic_id,
-                                disable_notification=is_assigned,
-                            )
-                        )
-                        sent_topic_msg_id = copied.message_id
-
-                    await db.update_message(
-                        db_msg_id,
-                        status="delivered",
-                        topic_msg_id=sent_topic_msg_id,
-                    )
-                    await set_safe_reaction(bot, user_id, items[0].message_id, "👍")
-
-                    if assignee_id:
-                        try:
-                            await bot.send_message(
-                                chat_id=SUPPORT_GROUP_ID,
-                                message_thread_id=new_topic_id,
-                                text=f'🔔 <a href="tg://user?id={assignee_id}">New reply from user</a>',
-                            )
-                        except TelegramBadRequest:
-                            pass
-                else:
-                    await message.answer(
-                        text=TEXTS[lang]["ticket_resolved_notify"].format(ticket_id=ticket_id)
-                    )
-                    return
-            else:
-                await db.add_log(
-                    actor_type="system",
-                    action="message_delivery_failed",
-                    ticket_id=ticket_id,
-                    message_id=db_msg_id,
-                    target_user_id=user_id,
-                    details={"error": str(exc)},
-                    level="error",
-                )
-
+        if not await deliver_to_support(bot, db, message, album, user, active_ticket):
+            return
         await maybe_send_offline_autoreply(message, db, ticket_id, lang)
     else:
         await message.answer(
             text=TEXTS[lang]["no_active_ticket_prompt"],
             reply_markup=get_write_to_pcklub_keyboard(lang),
         )
+
+
+async def deliver_to_support(bot, db, message, album, user, ticket):
+    items = album or [message]
+    user_id = message.from_user.id
+    ticket_id = ticket["ticket_id"]
+    topic_id = ticket["topic_id"]
+    assignee = ticket.get("support_assignee_nickname")
+    ids = await register_items(db, ticket_id, user_id, items, to_support=True, actor_id=user_id)
+    try:
+        try:
+            await forward_items(bot, db, items, ids, user_id, topic_id=topic_id, silent=bool(assignee))
+        except TelegramAPIError as exc:
+            if not is_topic_missing_error(exc):
+                raise
+            new_topic = await recover_deleted_topic(
+                bot=bot, db=db, ticket=ticket, user=user,
+                username=f"@{message.from_user.username}" if message.from_user.username else "—",
+                old_topic_id=topic_id, error_text=str(exc))
+            if not new_topic:
+                raise
+            topic_id = new_topic
+            await forward_items(bot, db, items, ids, user_id, topic_id=topic_id, silent=bool(assignee))
+    except TelegramAPIError as exc:
+        await record_failure(db, ticket_id, ids, user_id, exc)
+        await message.answer(
+            f"⚠️ #{ticket_id} Doručenie sa nepodarilo potvrdiť. Skúste správu odoslať znova."
+            if user["lang"] == "sk" else
+            f"⚠️ #{ticket_id} Delivery could not be confirmed. Please resend your message.")
+        return False
+
+    await set_safe_reaction(bot, user_id, items[0].message_id, "👍")
+    if assignee:
+        try:
+            await bot.send_message(
+                chat_id=SUPPORT_GROUP_ID, message_thread_id=topic_id,
+                text=f'🔔 <a href="tg://user?id={assignee}">New reply from user</a>')
+        except TelegramAPIError:
+            logging.warning("Cannot notify assignee for ticket %s", ticket_id)
+    return True

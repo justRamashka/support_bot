@@ -139,7 +139,7 @@ async def resolve_agent_label(bot: Bot, assignee_id: int | None) -> str | None:
         member = await bot.get_chat_member(SUPPORT_GROUP_ID, assignee_id)
         return format_agent_name(member.user)
     except TelegramBadRequest:
-        return f"Agent {assignee_id}"
+        return f"Admin {assignee_id}"
 
 
 def render_ticket_card_text(
@@ -164,7 +164,7 @@ def render_ticket_card_text(
 
     assignee_id = ticket.get("support_assignee_nickname")
     if assignee_id:
-        display_name = html.escape(agent_label or f"Agent {assignee_id}")
+        display_name = html.escape(agent_label or f"Admin {assignee_id}")
         assigned_label = f'<a href="tg://user?id={assignee_id}">{display_name}</a>'
     else:
         assigned_label = "<i>Unassigned</i>"
@@ -184,9 +184,10 @@ def render_ticket_card_text(
         f"• <b>User:</b> {html.escape(full_name)}\n"
         f"• <b>ID:</b> <code>{ticket['user_id']}</code> ({html.escape(username)})\n"
         f"• <b>Language:</b> {lang}"
-        f"{reachability_line}"
+        f"{reachability_line}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"💡 <i>Reply to a user's message to send a response.</i>"
     )
-
 
 async def update_ticket_card(
     bot: Bot,
@@ -357,10 +358,10 @@ async def sync_ticket_alert(bot: Bot, db: Database, ticket_id: int) -> None:
             agent_label = f"ID {assignee_id}"
 
     status_map = {
-        "new": "🆕 <b>New ticket</b> (waiting for agent)",
+        "new": "🆕 <b>New ticket</b> (waiting for admin)",
         "open": f"🟢 <b>In progress</b> — taken by <b>{html.escape(agent_label)}</b>",
-        "waiting_for_user": f"💬 <b>Waiting for user</b> — agent: <b>{html.escape(agent_label)}</b>",
-        "resolved": f"🔴 <b>Resolved</b> (agent: {html.escape(agent_label)})",
+        "waiting_for_user": f"💬 <b>Waiting for user</b> — admin: <b>{html.escape(agent_label)}</b>",
+        "resolved": f"🟢 <b>Resolved</b> (admin: {html.escape(agent_label)})",
         "archived": "📦 <b>Archived</b>",
     }
 
@@ -402,7 +403,6 @@ async def sync_ticket_alert(bot: Bot, db: Database, ticket_id: int) -> None:
         await db.set_alert_message(ticket_id, sent.message_id)
     except TelegramBadRequest:
         pass
-
 
 
 CONTENT_TYPE_SHORT_LABELS = {

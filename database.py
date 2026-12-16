@@ -1,5 +1,7 @@
 import asyncio
 import json
+import logging
+from functools import wraps
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
@@ -28,6 +30,21 @@ def _to_naive_utc(dt: datetime | None) -> datetime | None:
     return dt
 
 
+def retry_transaction(operation):
+    """Replay the entire database-only operation after a rolled-back deadlock."""
+    @wraps(operation)
+    async def run(*args, **kwargs):
+        for attempt in range(3):
+            try:
+                return await operation(*args, **kwargs)
+            except pymysql.err.OperationalError as exc:
+                if not exc.args or exc.args[0] not in RETRYABLE_MYSQL_ERRORS or attempt == 2:
+                    raise
+                logging.warning("Retrying %s after SQL error %s", operation.__name__, exc.args[0])
+                await asyncio.sleep(.05 * (attempt + 1))
+    return run
+
+
 class Database:
     def __init__(self) -> None:
         self.pool: aiomysql.Pool | None = None
@@ -46,6 +63,13 @@ class Database:
             cursorclass=aiomysql.DictCursor,
         )
         async with self.transaction() as cur:
+            await cur.execute("""
+                CREATE TABLE IF NOT EXISTS bot_fsm (
+                    session_id VARCHAR(255) PRIMARY KEY,
+                    state VARCHAR(255) NULL,
+                    payload JSON NULL
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+            """)
             await cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ticket_history_previews (
@@ -71,35 +95,24 @@ class Database:
 
     @asynccontextmanager
     async def transaction(self):
-        """Відкриває транзакцію з автоматичним повтором при блокуваннях MariaDB (1020/1213)."""
-        assert self.pool is not None, "Database pool is not initialized"
-        for attempt in range(3):
-            async with self.pool.acquire() as conn:
-                await conn.begin()
-                try:
-                    async with conn.cursor() as cur:
-                        yield cur
-                    await conn.commit()
-                    return
-                except pymysql.err.OperationalError as exc:
-                    await conn.rollback()
-                    if exc.args and exc.args[0] in RETRYABLE_MYSQL_ERRORS and attempt < 2:
-                        await asyncio.sleep(0.05 * (attempt + 1))
-                        continue
-                    raise
-                except Exception:
-                    await conn.rollback()
-                    raise
-
-
+        async with self.pool.acquire() as conn:
+            await conn.begin()
+            try:
+                async with conn.cursor() as cur:
+                    yield cur
+                await conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
 
     @asynccontextmanager
     async def cursor(self):
-        """Курсор для запитів читання (SELECT)."""
-        assert self.pool is not None, "Database pool is not initialized"
         async with self.pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                yield cur
+            try:
+                async with conn.cursor() as cur:
+                    yield cur
+            finally:
+                await conn.rollback()
 
     # =====================================================================
     # ВНУТРІШНІЙ АУДИТ-ЛОГ (ВИКЛИКАЄТЬСЯ ВСЕРЕДИНІ ТРАНЗАКЦІЇ)
@@ -142,6 +155,7 @@ class Database:
     # USERS
     # =====================================================================
     # Додайте в секцію USERS класу Database:
+    @retry_transaction
     async def set_user_unreachable(
         self,
         tg_id: int,
@@ -186,6 +200,7 @@ class Database:
                 )
 
     # Оновіть set_topic у секції TICKETS, щоб підтримувати перестворення топіка:
+    @retry_transaction
     async def set_topic(
         self,
         ticket_id: int,
@@ -222,6 +237,7 @@ class Database:
         last_name = user.get("last_name") or ""
         return is_valid_name(first_name) and is_valid_name(last_name)
 
+    @retry_transaction
     async def register_user(
         self,
         tg_id: int,
@@ -252,6 +268,7 @@ class Database:
                 details={"lang": lang, "first_name": first_name, "last_name": last_name},
             )
 
+    @retry_transaction
     async def update_user(
         self,
         tg_id: int,
@@ -291,6 +308,7 @@ class Database:
                 details={"old": old_snapshot, "new": updates},
             )
 
+    @retry_transaction
     async def block_user(
         self,
         tg_id: int,
@@ -318,6 +336,7 @@ class Database:
                 level="warning",
             )
 
+    @retry_transaction
     async def unblock_user(self, tg_id: int, actor_tg_id: int | None = None) -> None:
         async with self.transaction() as cur:
             await cur.execute(
@@ -338,6 +357,7 @@ class Database:
             return False
         return user["ban_until"] > _utc_now()
 
+    @retry_transaction
     async def remove_user(self, tg_id: int, actor_tg_id: int | None = None) -> None:
         """Анонімізує профіль (очищає ім'я), зберігаючи історію тікетів."""
         async with self.transaction() as cur:
@@ -361,6 +381,7 @@ class Database:
     # =====================================================================
     # TICKETS
     # =====================================================================
+    @retry_transaction
     async def create_ticket(self, user_id: int) -> int:
         now = _utc_now()
         async with self.transaction() as cur:
@@ -419,22 +440,28 @@ class Database:
             await cur.execute("SELECT * FROM tickets WHERE topic_id = %s", (topic_id,))
             return await cur.fetchone()
 
+    @retry_transaction
     async def change_ticket_state(
         self,
         ticket_id: int,
         state: str,
         actor_type: str = "support",
         actor_tg_id: int | None = None,
-    ) -> None:
+        *,
+        expected_state: str | None = None,
+        older_than: datetime | None = None,
+    ) -> bool:
         now = _utc_now()
         async with self.transaction() as cur:
             await cur.execute(
-                "SELECT user_id, state FROM tickets WHERE ticket_id = %s FOR UPDATE",
+                "SELECT user_id, state, last_state_modification FROM tickets WHERE ticket_id = %s FOR UPDATE",
                 (ticket_id,),
             )
             row = await cur.fetchone()
-            if not row:
-                return
+            if not row or (expected_state and row["state"] != expected_state):
+                return False
+            if older_than and row["last_state_modification"] >= _to_naive_utc(older_than):
+                return False
 
             old_state = row["state"]
             await cur.execute(
@@ -462,17 +489,20 @@ class Database:
                 target_user_id=row["user_id"],
                 details={"old_state": old_state, "new_state": state},
             )
+            return True
 
-    async def assign_ticket(self, ticket_id: int, support_id: int) -> None:
+    @retry_transaction
+    async def assign_ticket(self, ticket_id: int, support_id: int) -> bool:
         now = _utc_now()
         async with self.transaction() as cur:
             await cur.execute(
-                "SELECT user_id, state FROM tickets WHERE ticket_id = %s FOR UPDATE",
+                "SELECT user_id, state, support_assignee_nickname FROM tickets WHERE ticket_id = %s FOR UPDATE",
                 (ticket_id,),
             )
             row = await cur.fetchone()
-            if not row:
-                return
+            if (not row or row["support_assignee_nickname"] is not None
+                    or row["state"] not in ACTIVE_TICKET_STATES):
+                return False
 
             old_state = row["state"]
             new_state = "open" if old_state == "new" else old_state
@@ -500,7 +530,9 @@ class Database:
                     "new_state": new_state,
                 },
             )
+            return True
 
+    @retry_transaction
     async def unassign_ticket(self, ticket_id: int, actor_tg_id: int | None = None) -> None:
         now = _utc_now()
         async with self.transaction() as cur:
@@ -520,6 +552,7 @@ class Database:
                 ticket_id=ticket_id,
             )
 
+    @retry_transaction
     async def add_message_to_ticket(self, ticket_id: int, message_id: int) -> None:
         now = _utc_now()
         async with self.transaction() as cur:
@@ -545,6 +578,7 @@ class Database:
             )
             return await cur.fetchall()
 
+    @retry_transaction
     async def set_autoreply_sent(self, ticket_id: int) -> None:
         now = _utc_now()
         async with self.transaction() as cur:
@@ -559,6 +593,7 @@ class Database:
                 ticket_id=ticket_id,
             )
 
+    @retry_transaction
     async def set_alert_message(self, ticket_id: int, alert_message_id: int | None) -> None:
         async with self.transaction() as cur:
             await cur.execute(
@@ -568,6 +603,7 @@ class Database:
     # =====================================================================
     # MESSAGES & ATTACHMENTS
     # =====================================================================
+    @retry_transaction
     async def mark_ticket_messages_seen(self, ticket_id: int) -> list[dict[str, Any]]:
         """
         Переводить усі доставлені повідомлення користувача у статус 'seen'
@@ -600,6 +636,7 @@ class Database:
                 )
             return rows
 
+    @retry_transaction
     async def mark_ticket_messages_answered(self, ticket_id: int) -> None:
         """Переводить повідомлення користувача у статус 'answered' після відповіді сапорту."""
         async with self.transaction() as cur:
@@ -614,6 +651,7 @@ class Database:
                 """,
                 (ticket_id,),
             )
+    @retry_transaction
     async def register_message(
         self,
         ticket_id: int,
@@ -694,6 +732,7 @@ class Database:
                 )
             return await cur.fetchone()
 
+    @retry_transaction
     async def update_message(
         self,
         message_id: int,
@@ -751,6 +790,7 @@ class Database:
                     details={"old_text": msg["text"], "new_text": text},
                 )
 
+    @retry_transaction
     async def delete_message(
         self,
         message_id: int,
@@ -793,6 +833,7 @@ class Database:
             )
             return await cur.fetchall()
 
+    @retry_transaction
     async def add_attachment(
         self,
         message_id: int,
@@ -817,6 +858,7 @@ class Database:
     # =====================================================================
     # LOGS (PUBLIC API)
     # =====================================================================
+    @retry_transaction
     async def add_log(
         self,
         actor_type: str,
@@ -959,16 +1001,25 @@ class Database:
                 await cur.execute(query, (agent_tg_id,))
                 return await cur.fetchall()
 
-    async def clear_ticket_topic(self, ticket_id: int) -> None:
+    @retry_transaction
+    async def clear_ticket_topic(
+        self, ticket_id: int, topic_id: int, user_id: int, reason: str,
+    ) -> None:
         async with self.transaction() as cur:
             await cur.execute(
                 """
                 UPDATE tickets
                 SET topic_id = NULL, card_message_id = NULL
-                WHERE ticket_id = %s
+                WHERE ticket_id = %s AND topic_id = %s AND state = 'archived'
                 """,
-                (ticket_id,),
+                (ticket_id, topic_id),
             )
+            if cur.rowcount:
+                await self._insert_log(
+                    cur, actor_type="system", action="topic_deleted",
+                    ticket_id=ticket_id, target_user_id=user_id,
+                    details={"topic_id": topic_id, "reason": reason},
+                )
 
     async def get_user_tickets_page(
         self,
@@ -1072,6 +1123,7 @@ class Database:
             )
             return await cur.fetchone()
 
+    @retry_transaction
     async def create_history_preview(
         self,
         ticket_id: int,
@@ -1091,6 +1143,7 @@ class Database:
             )
             return cur.lastrowid
 
+    @retry_transaction
     async def extend_history_preview(self, preview_id: int, ttl_minutes: int = 30) -> None:
         async with self.transaction() as cur:
             await cur.execute(
@@ -1115,6 +1168,7 @@ class Database:
             )
             return await cur.fetchall()
 
+    @retry_transaction
     async def delete_history_preview_record(self, preview_id: int) -> None:
         async with self.transaction() as cur:
             await cur.execute(
@@ -1132,3 +1186,13 @@ class Database:
                 """
             )
             return await cur.fetchall()
+
+
+
+    async def get_ticket_by_alert_msg(self, alert_message_id: int) -> dict[str, Any] | None:
+        async with self.cursor() as cur:
+            await cur.execute(
+                "SELECT * FROM tickets WHERE alert_message_id = %s LIMIT 1",
+                (alert_message_id,),
+            )
+            return await cur.fetchone()

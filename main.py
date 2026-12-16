@@ -3,27 +3,23 @@ import contextlib
 import logging
 import socket
 
-from utils import AlbumMiddleware
-
-import logging
-from config import BOT_TOKEN, DEBUG
-
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import BotCommand
+from aiogram.fsm.storage.memory import SimpleEventIsolation
+from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat
 
-from config import BOT_TOKEN, SUPPORT_GROUP_ID
+from config import ALERT_GROUP_ID, BOT_TOKEN, DEBUG, SUPPORT_GROUP_ID
 from database import Database
+from delivery import skip_delivered
 from handlers import setup_routers
+from health import monitor_poll
+from storage import MariaStorage
 from tasks import ticket_lifecycle_worker
-from aiogram.types import (
-    BotCommand,
-    BotCommandScopeAllPrivateChats,
-    BotCommandScopeChat,
-)
+from utils import AlbumMiddleware
+
 
 async def setup_bot_commands(bot: Bot) -> None:
     # Очищаємо глобальний список, щоб команди не дублювалися в сторонніх чатах
@@ -44,13 +40,12 @@ async def setup_bot_commands(bot: Bot) -> None:
         scope=BotCommandScopeAllPrivateChats(),
     )
 
-    # 2. Меню для сапорту (лише всередині супергрупи SUPPORT_GROUP_ID)
+    # 2. Меню для сапорту (у групі з усіма тікетами SUPPORT_GROUP_ID)
     support_commands = [
         BotCommand(command="history", description="Ticket history: /history <user_id>"),
         BotCommand(command="ban", description="Ban user: /ban <1h|7d|perm> <reason>"),
         BotCommand(command="unban", description="Unban user in current ticket"),
         BotCommand(command="del", description="Delete replied message for both sides"),
-        BotCommand(command="note", description="Leave an internal note in topic"),
     ]
     try:
         await bot.set_my_commands(
@@ -60,6 +55,18 @@ async def setup_bot_commands(bot: Bot) -> None:
     except TelegramAPIError as exc:
         logging.warning("Failed to set support group commands: %s", exc)
 
+    # 3. Меню для головної супергрупи (ALERT_GROUP_ID)
+    if ALERT_GROUP_ID and ALERT_GROUP_ID != SUPPORT_GROUP_ID:
+        alert_group_commands = [
+            BotCommand(command="history", description="Ticket history: /history <user_id>"),
+        ]
+        try:
+            await bot.set_my_commands(
+                commands=alert_group_commands,
+                scope=BotCommandScopeChat(chat_id=ALERT_GROUP_ID),
+            )
+        except TelegramAPIError as exc:
+            logging.warning("Failed to set alert group commands: %s", exc)
 
 
 
@@ -94,7 +101,7 @@ async def verify_support_group_setup(bot: Bot) -> None:
 
 
 async def main() -> None:
-    log_level = logging.DEBUG if DEBUG else logging.ERROR
+    log_level = logging.DEBUG if DEBUG else logging.INFO
 
     logging.basicConfig(
         level=log_level,
@@ -118,25 +125,32 @@ async def main() -> None:
         session=session,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
-    dp = Dispatcher()
-    dp.message.middleware(AlbumMiddleware(latency=1.2))
+    session.middleware(monitor_poll)
+    # Collect album updates before acquiring the per-user FSM lock.
+    dp = Dispatcher(storage=MariaStorage(db), events_isolation=SimpleEventIsolation(),
+                    disable_fsm=True)
+    dp.update.outer_middleware(AlbumMiddleware(latency=1.2))
+    dp.update.outer_middleware(dp.fsm)
+    dp.message.outer_middleware(skip_delivered)
     dp.include_router(setup_routers())
 
-    worker_task = asyncio.create_task(ticket_lifecycle_worker(bot, db))
+    worker_task = None
 
     try:
         await setup_bot_commands(bot)
-        await bot.delete_webhook(drop_pending_updates=True)
+        await bot.delete_webhook(drop_pending_updates=False)
         await verify_support_group_setup(bot)
+        worker_task = asyncio.create_task(ticket_lifecycle_worker(bot, db))
         await dp.start_polling(
             bot,
             db=db,
             allowed_updates=dp.resolve_used_update_types(),
         )
     finally:
-        worker_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await worker_task
+        if worker_task:
+            worker_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker_task
         await bot.session.close()
         await db.close()
 
